@@ -3,6 +3,7 @@
 import sys
 import subprocess
 import argparse
+import ipaddress
 from colors import GREEN, RED, YELLOW, CYAN, BOLD, RESET, WHITE, MAGENTA, BLUE
 
 
@@ -34,10 +35,18 @@ from vpc_lib import (
     attach_veth_to_bridges,
     add_static_routes,
     enable_forwarding_between_bridges,
+    remove_static_routes,
+    remove_peering_rules,
+    peering_veth_names,
+    get_peering,
+    list_peerings_for_vpc,
+    add_peering_to_state,
+    remove_peering_from_state,
     setup_logging,
     add_vpc_to_state,
     add_subnet_to_state,
     get_vpc_from_state,
+    find_overlapping_vpc,
     set_subnet_type,
     remove_vpc_from_state,
     remove_subnet_from_state,
@@ -48,6 +57,7 @@ from vpc_lib import (
     namespace_exists,
     list_vpc_namespaces,
     list_vpcctl_bridges,
+    list_peering_veths,
     link_exists,
     delete_namespace,
     delete_link,
@@ -58,6 +68,10 @@ from vpc_lib import (
 
 def create_vpc(name, cidr):
     print(f"\n{BOLD}{WHITE}── Creating VPC: {name} ({cidr}) ──{RESET}")
+    overlapping = find_overlapping_vpc(name, cidr)
+    if overlapping:
+        print(f"{RED}CIDR {cidr} overlaps VPC {overlapping} ({get_vpc_from_state(overlapping)['cidr']}). VPCs must not overlap.{RESET}")
+        return
     create_bridge(name)
     pin_bridge_mac(name)
     add_vpc_to_state(name, cidr)
@@ -117,6 +131,10 @@ def delete_vpc(vpc_name):
         print(f"{YELLOW}VPC {vpc_name} does not exist — nothing to delete.{RESET}")
         return
 
+    # 0. peerings with other VPCs (rules, routes, peering veth)
+    for peering in list_peerings_for_vpc(vpc_name):
+        vpc_unpeering(*peering["vpcs"])
+
     # 1. subnets recorded in state (namespaces, web servers, veths, NAT rules, gateway IPs)
     for subnet_name in list(vpc["subnets"]) if vpc else []:
         delete_subnet(vpc_name, subnet_name)
@@ -149,6 +167,8 @@ def delete_all_vpcs():
     for line in result.stdout.splitlines():
         if line.strip() and "_ns_" in line.split()[0]:
             delete_namespace(line.split()[0])
+    for veth in list_peering_veths():
+        delete_link(veth)
     print(f"{BOLD}{MAGENTA}── All VPCs deleted ──{RESET}\n")
 
 def test_isolation(from_subnet, target_ip):
@@ -184,11 +204,73 @@ def enable_private_subnet(private_subnet_cidr, subnet_name=None, test_ip=None):
 def automating_server_deployment(vpc_name, subnet_name, port):
     deploy_webserver(vpc_name, subnet_name, port)
 
-def vpc_peering(vpc1_name, vpc2_name,  vpc1_cidr, vpc2_cidr):
+def _validate_allowed_cidrs(vpc_name, vpc, cidrs):
+    """Every allowed CIDR must be a valid network inside the VPC's own range."""
+    vpc_net = ipaddress.ip_network(vpc["cidr"], strict=False)
+    for cidr in cidrs:
+        try:
+            net = ipaddress.ip_network(cidr, strict=True)
+        except ValueError:
+            print(f"{RED}{cidr} is not a valid network CIDR (use the network address, e.g. 10.1.1.0/24).{RESET}")
+            return False
+        if not net.subnet_of(vpc_net):
+            print(f"{RED}{cidr} is not inside VPC {vpc_name} ({vpc['cidr']}).{RESET}")
+            return False
+    return True
+
+def vpc_peering(vpc1_name, vpc2_name, vpc1_allow=None, vpc2_allow=None):
+    print(f"\n{BOLD}{WHITE}── Peering VPC {vpc1_name} <-> {vpc2_name} ──{RESET}")
+    vpc1, vpc2 = get_vpc_from_state(vpc1_name), get_vpc_from_state(vpc2_name)
+    if vpc1_name == vpc2_name:
+        print(f"{RED}A VPC cannot be peered with itself.{RESET}")
+        return
+    for name, vpc in ((vpc1_name, vpc1), (vpc2_name, vpc2)):
+        if vpc is None:
+            print(f"{RED}VPC {name} does not exist. Create it first with create-vpc.{RESET}")
+            return
+    if ipaddress.ip_network(vpc1["cidr"], strict=False).overlaps(ipaddress.ip_network(vpc2["cidr"], strict=False)):
+        print(f"{RED}VPC CIDRs overlap ({vpc1['cidr']} / {vpc2['cidr']}) — they cannot be peered.{RESET}")
+        return
+
+    # default: the whole VPC range; otherwise only the CIDRs given
+    vpc1_cidrs = vpc1_allow or [vpc1["cidr"]]
+    vpc2_cidrs = vpc2_allow or [vpc2["cidr"]]
+    if not _validate_allowed_cidrs(vpc1_name, vpc1, vpc1_cidrs) or not _validate_allowed_cidrs(vpc2_name, vpc2, vpc2_cidrs):
+        return
+
+    existing = get_peering(vpc1_name, vpc2_name)
+    if existing:
+        same = {vpc1_name: sorted(vpc1_cidrs), vpc2_name: sorted(vpc2_cidrs)} == {k: sorted(v) for k, v in existing["allowed"].items()}
+        if same:
+            print(f"{YELLOW}VPCs {vpc1_name} and {vpc2_name} are already peered with these CIDRs.{RESET}")
+        else:
+            print(f"{YELLOW}VPCs {vpc1_name} and {vpc2_name} are already peered with different CIDRs: {existing['allowed']}. Run unpeer-vpc first to change them.{RESET}")
+        return
+
     create_vpcs_veth_peer(vpc1_name, vpc2_name)
-    attach_veth_to_bridges(vpc1_name, vpc2_name )
-    add_static_routes(vpc1_cidr,vpc2_cidr, vpc1_name, vpc2_name)
-    enable_forwarding_between_bridges(vpc1_name, vpc2_name)
+    attach_veth_to_bridges(vpc1_name, vpc2_name)
+    rules = enable_forwarding_between_bridges(vpc1_name, vpc2_name, vpc1_cidrs, vpc2_cidrs)
+    routes = add_static_routes(vpc1_name, vpc2_name, vpc1_cidrs, vpc2_cidrs)
+    add_peering_to_state({
+        "vpcs": [vpc1_name, vpc2_name],
+        "veths": list(peering_veth_names(vpc1_name, vpc2_name)),
+        "allowed": {vpc1_name: vpc1_cidrs, vpc2_name: vpc2_cidrs},
+        "rules": rules,
+        "routes": routes,
+    })
+    print(f"{BOLD}{MAGENTA}── Peering {vpc1_name} <-> {vpc2_name} ready: {', '.join(vpc1_cidrs)} <-> {', '.join(vpc2_cidrs)} ──{RESET}\n")
+
+def vpc_unpeering(vpc1_name, vpc2_name):
+    print(f"\n{BOLD}{WHITE}── Removing peering {vpc1_name} <-> {vpc2_name} ──{RESET}")
+    peering = get_peering(vpc1_name, vpc2_name)
+    if peering is None:
+        print(f"{YELLOW}VPCs {vpc1_name} and {vpc2_name} are not peered — nothing to remove.{RESET}")
+        return
+    remove_peering_rules(peering["rules"])
+    remove_static_routes(peering["routes"])
+    delete_link(peering["veths"][0])  # deleting one end of a veth pair deletes both
+    remove_peering_from_state(vpc1_name, vpc2_name)
+    print(f"{BOLD}{MAGENTA}── Peering {vpc1_name} <-> {vpc2_name} removed ──{RESET}\n")
 
 def main():
     parser = argparse.ArgumentParser(
@@ -241,14 +323,17 @@ def main():
     p_deploy_webserver.add_argument("--port", required=True, help="")
 
 
-    # vpc_peering
-    p_vpc_peering = subparsers.add_parser("vpc-peering", help="")
-    p_vpc_peering.add_argument("--vpc1_name", help="")
-    p_vpc_peering.add_argument("--vpc2_name", help="")
-    p_vpc_peering.add_argument("--bridge1_name", help="")
-    p_vpc_peering.add_argument("--bridge2_name", help="")
-    p_vpc_peering.add_argument("--vpc1_cidr", help="")
-    p_vpc_peering.add_argument("--vpc2_cidr", help="")
+    # peer-vpc
+    p_peer = subparsers.add_parser("peer-vpc", help="Peer two VPCs: only the allowed CIDRs can talk across them")
+    p_peer.add_argument("--vpc1",       required=True, help="First VPC name (e.g. vpc1)")
+    p_peer.add_argument("--vpc2",       required=True, help="Second VPC name (e.g. vpc2)")
+    p_peer.add_argument("--vpc1_allow", nargs="+", help="CIDR(s) in vpc1 allowed to talk to vpc2 (default: whole vpc1 CIDR)")
+    p_peer.add_argument("--vpc2_allow", nargs="+", help="CIDR(s) in vpc2 allowed to talk to vpc1 (default: whole vpc2 CIDR)")
+
+    # unpeer-vpc
+    p_unpeer = subparsers.add_parser("unpeer-vpc", help="Remove the peering between two VPCs")
+    p_unpeer.add_argument("--vpc1", required=True, help="First VPC name")
+    p_unpeer.add_argument("--vpc2", required=True, help="Second VPC name")
 
  
     # delete — a whole VPC, one subnet of a VPC, or everything
@@ -289,15 +374,11 @@ def main():
     elif args.command == "deploy-webserver":
         automating_server_deployment(vpc_name=args.vpc_name, subnet_name=args.subnet_name, port=args.port)
  
-    elif args.command == "peer_vpc":
-        vpc_peering(
-            vpc1_name=args.vpc1_name, 
-            vpc2_name=args.vpc2_name, 
-            bridge1_name=args.bridge1_name, 
-            bridge2_name=args.bridge2_name, 
-            vpc1_cidr=args.vpc1_cidr, 
-            vpc2_cidr=args.vpc2_cidr,
-        )
+    elif args.command == "peer-vpc":
+        vpc_peering(args.vpc1, args.vpc2, vpc1_allow=args.vpc1_allow, vpc2_allow=args.vpc2_allow)
+
+    elif args.command == "unpeer-vpc":
+        vpc_unpeering(args.vpc1, args.vpc2)
 
     elif args.command == "delete":
         if args.all:

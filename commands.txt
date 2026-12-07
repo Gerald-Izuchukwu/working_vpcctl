@@ -31,10 +31,7 @@ sudo python3 vpc.py enable-private-subnet --cidr 10.2.3.0/24 --subnet vpc2_ns_su
 4. deploy webserver 
 sudo python3 vpc.py deploy-webserver --vpc_name vpc1 subnet_name subnet1 --port 8080
 
-#vpc peering
-sudo python3 vpc.py peer-vpc --vpc1_name vpc1 \
---vpc2_name vpc2 \
---bridge1_name  
+#vpc peering -> see the "#vpc peering (step 4)" section at the bottom
 
 sudo ip netns del vpc2_ns_subnet1
 sudo ip netns del vpc2_ns_subnet2
@@ -90,10 +87,7 @@ python3 vpc.py enable-private-subnet --cidr 10.2.3.0/24 --subnet vpc2_ns_subnet3
 4. deploy webserver 
 python3 vpc.py deploy-webserver --vpc_name vpc1 subnet_name subnet1 --port 8080
 
-#vpc peering
-python3 vpc.py peer-vpc --vpc1_name vpc1 \
---vpc2_name vpc2 \
---bridge1_name  
+#vpc peering -> see the "#vpc peering (step 4)" section at the bottom
 
 ip netns del vpc2_ns_subnet1
 ip netns del vpc2_ns_subnet2
@@ -177,3 +171,37 @@ python3 vpc.py deploy-webserver --vpc_name vpc2 --subnet_name subnet1 --port 808
 ip netns exec vpc1_ns_subnet1 curl -s -m 3 http://10.2.1.10:8080 || echo "blocked (expected)"
 ip netns exec vpc2_ns_subnet2 curl -s -m 3 http://10.2.1.10:8080 | head -3
 curl -s -m 3 http://10.2.1.10:8080 | head -3
+
+
+#vpc peering (step 4)
+# peer-vpc creates a veth pair between the two bridges (flooding off so no broadcast leaks),
+# inserts ACCEPT rules above the isolation DROP rules for ONLY the allowed CIDR pairs,
+# and adds static routes in the allowed subnets. Peering is not transitive.
+# without --vpc1_allow / --vpc2_allow the whole VPC CIDRs are allowed.
+
+# allow only vpc1/subnet1 <-> vpc2/subnet1
+python3 vpc.py peer-vpc --vpc1 vpc1 --vpc2 vpc2 --vpc1_allow 10.1.1.0/24 --vpc2_allow 10.2.1.0/24
+
+# several CIDRs per side
+python3 vpc.py peer-vpc --vpc1 vpc1 --vpc2 vpc2 --vpc1_allow 10.1.1.0/24 10.1.2.0/24 --vpc2_allow 10.2.1.0/24
+
+# whole VPCs
+python3 vpc.py peer-vpc --vpc1 vpc1 --vpc2 vpc2
+
+# test: allowed pair works, everything else is still blocked
+python3 vpc.py test-connectivity --subnet1 vpc1_ns_subnet1 --subnet2 vpc2_ns_subnet1 --test_ip 10.2.1.10   # Reachable
+python3 vpc.py test-isolation --from_subnet vpc1_ns_subnet2 --target_ip 10.2.1.10                           # Blocked (subnet2 not allowed)
+python3 vpc.py test-isolation --from_subnet vpc1_ns_subnet1 --target_ip 10.2.2.10                           # Blocked (subnet2 not allowed)
+ip netns exec vpc1_ns_subnet1 curl -s -m 3 http://10.2.1.10:8080 | head -3                                  # web server across the peering
+
+# inspect
+iptables -S FORWARD                                  # peering ACCEPT rules sit above the DROP rules
+ip netns exec vpc1_ns_subnet1 ip route               # 10.2.1.0/24 via 10.1.1.1
+bridge -d link show dev p_vpc1_vpc2 | grep flood     # flood off
+python3 -c "import json; print(json.dumps(json.load(open('vpcctl_state.json'))['peerings'], indent=2))"
+
+# remove the peering (also happens automatically when either VPC is deleted)
+python3 vpc.py unpeer-vpc --vpc1 vpc1 --vpc2 vpc2
+
+# create-vpc now refuses a CIDR that overlaps an existing VPC
+python3 vpc.py create-vpc --cidr 10.1.128.0/17 --name vpc4      # refused: overlaps vpc1

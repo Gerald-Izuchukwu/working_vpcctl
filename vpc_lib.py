@@ -56,13 +56,15 @@ def setup_logging(argv):
 
 def load_state():
     if not os.path.exists(STATE_FILE):
-        return {"vpcs": {}}
+        return {"vpcs": {}, "peerings": []}
     try:
         with open(STATE_FILE) as f:
-            return json.load(f)
+            state = json.load(f)
+        state.setdefault("peerings", [])
+        return state
     except json.JSONDecodeError:
         print(f"{RED}State file {STATE_FILE} is corrupted — starting with an empty state.{RESET}")
-        return {"vpcs": {}}
+        return {"vpcs": {}, "peerings": []}
 
 
 def save_state(state):
@@ -88,7 +90,6 @@ def add_vpc_to_state(vpc_name, cidr):
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "subnets": {},
         "iptables_rules": [],
-        "peerings": [],
     }
     save_state(state)
     print(f"{CYAN}State: VPC {vpc_name} ({cidr}) recorded.{RESET}")
@@ -137,6 +138,15 @@ def remove_subnet_from_state(vpc_name, subnet_name):
     print(f"{CYAN}State: subnet {subnet_name} removed from VPC {vpc_name}.{RESET}")
 
 
+def find_overlapping_vpc(vpc_name, cidr):
+    """Name of another VPC whose CIDR overlaps this one, or None. VPCs must not overlap."""
+    net = ipaddress.ip_network(cidr, strict=False)
+    for other_name, other in load_state()["vpcs"].items():
+        if other_name != vpc_name and net.overlaps(ipaddress.ip_network(other["cidr"], strict=False)):
+            return other_name
+    return None
+
+
 def find_subnet_by_cidr(cidr):
     """Returns (vpc_name, subnet_name) for the subnet with this CIDR, or (None, None)."""
     for vpc_name, vpc in load_state()["vpcs"].items():
@@ -156,6 +166,33 @@ def set_subnet_type(cidr, subnet_type):
     state["vpcs"][vpc_name]["subnets"][subnet_name]["type"] = subnet_type
     save_state(state)
     print(f"{CYAN}State: subnet {subnet_name} in VPC {vpc_name} marked {subnet_type}.{RESET}")
+
+
+def get_peering(vpc1_name, vpc2_name):
+    """The peering between two VPCs (in either order), or None."""
+    for peering in load_state()["peerings"]:
+        if set(peering["vpcs"]) == {vpc1_name, vpc2_name}:
+            return peering
+    return None
+
+
+def list_peerings_for_vpc(vpc_name):
+    return [p for p in load_state()["peerings"] if vpc_name in p["vpcs"]]
+
+
+def add_peering_to_state(peering):
+    state = load_state()
+    state["peerings"] = [p for p in state["peerings"] if set(p["vpcs"]) != set(peering["vpcs"])]
+    state["peerings"].append(peering)
+    save_state(state)
+    print(f"{CYAN}State: peering {peering['vpcs'][0]} <-> {peering['vpcs'][1]} recorded.{RESET}")
+
+
+def remove_peering_from_state(vpc1_name, vpc2_name):
+    state = load_state()
+    state["peerings"] = [p for p in state["peerings"] if set(p["vpcs"]) != {vpc1_name, vpc2_name}]
+    save_state(state)
+    print(f"{CYAN}State: peering {vpc1_name} <-> {vpc2_name} removed.{RESET}")
 
 
 def create_bridge(name):
@@ -483,6 +520,13 @@ def get_bridge_cidr(vpc_name):
     return str(min(networks, key=lambda n: n.prefixlen))
 
 
+def list_peering_veths():
+    """Veths that follow vpcctl's peering naming convention (p_<vpc1>_<vpc2>)."""
+    result = subprocess.run(["ip", "-o", "link", "show", "type", "veth"], capture_output=True, text=True)
+    names = [line.split(":")[1].strip().split("@")[0] for line in result.stdout.splitlines() if line.strip()]
+    return [name for name in names if name.startswith("p_")]
+
+
 def stop_namespace_processes(ns_name):
     """Kill everything running inside a namespace (e.g. web servers).
     Without this, 'ip netns delete' leaves the processes and the network stack alive."""
@@ -732,101 +776,100 @@ def deploy_webserver(vpc_name, subnet_name, port=8080):
 
 
 ## VPC PEERING
+# Both bridges live on the same host, so cross-VPC packets are routed by the host
+# (subnet -> its gateway on br_<vpc1> -> br_<vpc2> -> subnet). What actually allows or blocks them
+# is iptables: each VPC has an isolation DROP rule (see isolate_vpc), and peering inserts ACCEPT
+# rules above it for the allowed CIDR pairs only. The veth pair links the two bridges as the
+# brief asks; flooding is turned off on its ports so broadcasts/ARP do not leak between the VPCs.
+
+def peering_veth_names(vpc1_name, vpc2_name):
+    """Names of the two ends of the peering veth (max 15 characters each)."""
+    vpc1_shortname, vpc2_shortname = create_short_name(vpc1_name, vpc2_name)
+    return f"p_{vpc1_shortname}_{vpc2_shortname}"[:15], f"p_{vpc2_shortname}_{vpc1_shortname}"[:15]
+
 
 def create_vpcs_veth_peer(vpc1_name, vpc2_name):
-    vpc1_shortname, vpc2_shortname = create_short_name(vpc1_name, vpc2_name)
-    check = subprocess.run(["ip", "link", "show", f"{vpc1_shortname}_veth_{vpc2_shortname}"], capture_output=True, text=True)
-    if check.returncode == 0:
-        print(f"Veth pair {vpc1_shortname}_veth_{vpc2_shortname} already exists.")
-        return 
-
-    else:
-        result = subprocess.run(["ip", "link", "add", f"{vpc1_shortname}_veth_{vpc2_shortname}", "type" "veth", "peer", "name", f"{vpc2_shortname}veth_{vpc1_shortname}ns"], capture_output=True, text=True)
-        if result.returncode != 0:
-            print(f"Error creating veth pair {vpc1_shortname}_veth_{vpc2_shortname} and {vpc2_shortname}_veth_{vpc1_shortname}")
-            print(result.stderr.strip())
-            return 
-
-        print(f"Veth pair {vpc1_shortname}_veth_{vpc2_shortname} and {vpc2_shortname}_veth_{vpc1_shortname} created.")
+    veth1, veth2 = peering_veth_names(vpc1_name, vpc2_name)
+    if link_exists(veth1):
+        print(f"{YELLOW}Peering veth pair {veth1} <-> {veth2} already exists.{RESET}")
+        return
+    result = subprocess.run(["ip", "link", "add", veth1, "type", "veth", "peer", "name", veth2], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Error creating peering veth pair {veth1} <-> {veth2}{RESET}")
+        print(result.stderr.strip())
+        return
+    print(f"{GREEN}Peering veth pair {BLUE}{veth1}{RESET} <-> {BLUE}{veth2}{RESET} {GREEN}created.{RESET}")
 
 
 def attach_veth_to_bridges(vpc1_name, vpc2_name):
-    vpc1_shortname, vpc2_shortname = create_short_name(vpc1_name, vpc2_name)
-    check = subprocess.run(["bridge", "link", "show"], capture_output=True, text=True)
-    if check.returncode == 0 and f"{vpc1_shortname}_veth_{vpc2_shortname}" in check.stdout:
-        print(f"Veth {vpc1_shortname}_veth_{vpc2_shortname} is already connected to bridge br_{vpc1_name}.")
-        return
-    elif check.returncode == 0 and f"{vpc2_shortname}_veth_{vpc1_shortname}" in check.stdout:
-        print(f"Veth {vpc2_shortname}_veth_{vpc1_shortname} is already connected to bridge br_{vpc2_name}.")
-        return
-    
-    else: 
-        result1 = subprocess.run(["ip", "link", "set", f"{vpc1_shortname}_veth_{vpc2_shortname}", "master", f"br{vpc1_name}"], capture_output=True, text=True)
-        bring_veth_up = subprocess.run(["ip", "link", "set", f"{vpc1_shortname}_veth_{vpc2_shortname}", "up" ])
-        result2 = subprocess.run(["ip", "link", "set", f"{vpc2_shortname}_veth_{vpc1_shortname}", "master", f"br{vpc2_name}"], capture_output=True, text=True)
-        bring_veth2_up = subprocess.run(["ip", "link", "set", f"{vpc2_shortname}_veth_{vpc1_shortname}", "up" ])
-
-        if result1.returncode != 0:
-            print(f"Error connecting {vpc1_shortname}_veth_{vpc2_shortname} to bridge br_{vpc1_name}")
-            print(result1.stderr.strip())
-            return
-        
-        if bring_veth_up.returncode != 0:
-            print(f"Error bringing {vpc1_shortname}_veth_{vpc2_shortname} up")
-            print(bring_veth_up.stderr.strip())
-            return
-        
-        if result2.returncode != 0:
-            print(f"Error connecting {vpc2_shortname}_veth_{vpc1_shortname} to bridge br_{vpc2_name}")
-            print(result1.stderr.strip())
-            return
-        
-        if bring_veth2_up.returncode != 0:
-            print(f"Error bringing {vpc2_shortname}_veth_{vpc1_shortname} up")
-            print(bring_veth2_up.stderr.strip())
-            return
-        
-        
-        print(f"Veth {vpc1_shortname}_veth_{vpc2_shortname} connected to bridge br_{vpc1_name} and is set up")
-        print(f"Veth {vpc2_shortname}_veth_{vpc1_shortname} connected to bridge br_{vpc2_name} and is set up")
+    veth1, veth2 = peering_veth_names(vpc1_name, vpc2_name)
+    for veth, vpc_name in ((veth1, vpc1_name), (veth2, vpc2_name)):
+        steps = [
+            (["ip", "link", "set", veth, "master", f"br_{vpc_name}"], f"attach {veth} to br_{vpc_name}"),
+            (["ip", "link", "set", veth, "up"], f"bring {veth} up"),
+            # keep the two VPCs separate layer-2 domains: no flooding, no MAC learning over the peering link
+            (["bridge", "link", "set", "dev", veth, "flood", "off", "mcast_flood", "off", "learning", "off"], f"disable flooding on {veth}"),
+            (["ip", "link", "set", "dev", veth, "type", "bridge_slave", "bcast_flood", "off"], f"disable broadcast flooding on {veth}"),
+        ]
+        for cmd, description in steps:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                print(f"{RED}Error: could not {description}{RESET}")
+                print(result.stderr.strip())
+                return
+        print(f"{GREEN}Veth {veth} attached to bridge br_{vpc_name} (up, flooding off).{RESET}")
 
 
-def add_static_routes(vpc1_cidr, vpc2_cidr, vpc1_name, vpc2_name):
-    result1 = subprocess.run(["ip", "route", "add", f"{vpc2_cidr}", "dev", f"br_{vpc1_name}"], capture_output=True, text=True)
-    result2 = subprocess.run(["ip", "route", "add", f"{vpc1_cidr}", "dev", f"br_{vpc2_name}"], capture_output=True, text=True)
-
-    if result1.returncode !=0:
-        print(f"Error adding {vpc2_cidr} to br_{vpc1_name}")
-        print(result1.stderr.strip())
-        return
-    
-    if result2.returncode !=0:
-        print(f"Error adding {vpc1_cidr} to br_{vpc2_name}")
-        print(result1.stderr.strip())
-        return
-    
-    if result1.returncode == 0:
-        print(f"Cidr {vpc2_cidr} has been added to the bridge br_{vpc1_name}")
-    if result2.returncode ==0:
-        print(f"Cidr {vpc1_cidr} has been added to the bridge br_{vpc2_name}")
+def enable_forwarding_between_bridges(vpc1_name, vpc2_name, vpc1_cidrs, vpc2_cidrs):
+    """Insert ACCEPT rules (above the isolation DROP rules) for every allowed CIDR pair, both directions.
+    Returns the rules so they can be stored with the peering and removed on unpeer."""
+    rules = []
+    for cidr1 in vpc1_cidrs:
+        for cidr2 in vpc2_cidrs:
+            for in_vpc, out_vpc, src, dst in ((vpc1_name, vpc2_name, cidr1, cidr2), (vpc2_name, vpc1_name, cidr2, cidr1)):
+                spec = ["-i", f"br_{in_vpc}", "-o", f"br_{out_vpc}", "-s", src, "-d", dst, "-j", "ACCEPT"]
+                # vpc_name=None: these rules belong to the peering, not to one VPC
+                if add_iptables_rule(None, "filter", "FORWARD", spec, insert=True):
+                    print(f"{GREEN}Peering rule: {src} ({in_vpc}) -> {dst} ({out_vpc}) allowed{RESET}")
+                    rules.append({"table": "filter", "chain": "FORWARD", "spec": spec})
+    return rules
 
 
-def enable_forwarding_between_bridges(vpc1_name, vpc2_name):
-    result1 = subprocess.run(["iptables", "-A", "FORWARD", "-i", f"br_{vpc1_name}", "-o", f"{vpc2_name}", "-j", "ACCEPT"], capture_output=True, text=True)
-    result2 = subprocess.run(["iptables", "-A", "FORWARD", "-i", f"br_{vpc2_name}", "-o", f"{vpc1_name}", "-j", "ACCEPT"], capture_output=True, text=True)
+def add_static_routes(vpc1_name, vpc2_name, vpc1_cidrs, vpc2_cidrs):
+    """In every subnet covered by the allowed CIDRs, add a route to the peer's allowed CIDRs via the
+    subnet's gateway. Returns the routes so they can be removed on unpeer."""
+    state = load_state()
+    routes = []
+    for local_vpc, local_cidrs, remote_cidrs in ((vpc1_name, vpc1_cidrs, vpc2_cidrs), (vpc2_name, vpc2_cidrs, vpc1_cidrs)):
+        for subnet_name, subnet in state["vpcs"][local_vpc]["subnets"].items():
+            subnet_net = ipaddress.ip_network(subnet["cidr"])
+            if not any(subnet_net.overlaps(ipaddress.ip_network(c)) for c in local_cidrs):
+                continue
+            gateway = subnet["gateway"].split("/")[0]
+            for remote_cidr in remote_cidrs:
+                result = subprocess.run(["ip", "netns", "exec", subnet["namespace"], "ip", "route", "replace", remote_cidr, "via", gateway], capture_output=True, text=True)
+                if result.returncode != 0:
+                    print(f"{RED}Error adding route {remote_cidr} via {gateway} in {subnet['namespace']}{RESET}")
+                    print(result.stderr.strip())
+                    continue
+                print(f"{GREEN}Route {remote_cidr} via {gateway} added in {subnet['namespace']}{RESET}")
+                routes.append({"namespace": subnet["namespace"], "dst": remote_cidr, "via": gateway})
+    return routes
 
-    if result1.returncode !=0:
-        print(f"Error adding FORWARD rule to br_{vpc1_name}")
-        print(result1.stderr.strip())
-        return
-    
 
-    if result2.returncode !=0:
-        print(f"Error adding FORWARD rule to br_{vpc2_name}")
-        print(result1.stderr.strip())
-        return
-    
-    if result1.returncode == 0:
-        print(f" FORWARD rule has been added to the bridge br_{vpc1_name}")
-    if result2.returncode ==0:
-        print(f" FORWARD rule has been added to the bridge br_{vpc2_name}")
+def remove_static_routes(routes):
+    for route in routes:
+        result = subprocess.run(["ip", "netns", "exec", route["namespace"], "ip", "route", "del", route["dst"], "via", route["via"]], capture_output=True, text=True)
+        if result.returncode == 0:
+            print(f"{GREEN}Route {route['dst']} removed from {route['namespace']}{RESET}")
+        else:
+            print(f"{YELLOW}Route {route['dst']} in {route['namespace']} already gone.{RESET}")
+
+
+def remove_peering_rules(rules):
+    for rule in rules:
+        rule_text = " ".join(rule["spec"])
+        if delete_iptables_rule(rule["table"], rule["chain"], rule["spec"]):
+            print(f"{GREEN}Peering rule removed: {rule_text}{RESET}")
+        else:
+            print(f"{YELLOW}Peering rule already gone: {rule_text}{RESET}")
