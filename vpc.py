@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 
+import sys
 import subprocess
 import argparse
+from colors import GREEN, RED, YELLOW, CYAN, BOLD, RESET, WHITE, MAGENTA, BLUE
+
 
 from vpc_lib import (
     create_bridge,
@@ -29,22 +32,29 @@ from vpc_lib import (
     create_vpcs_veth_peer,
     attach_veth_to_bridges,
     add_static_routes,
-    enable_forwarding_between_bridges
-
-
+    enable_forwarding_between_bridges,
+    setup_logging,
+    add_vpc_to_state,
+    add_subnet_to_state,
+    get_vpc_from_state,
+    set_subnet_type,
 )
 
 def create_vpc(name, cidr):
-    print(f"\n── Creating VPC: {name} ({cidr}) ──")
+    print(f"\n{BOLD}{WHITE}── Creating VPC: {name} ({cidr}) ──{RESET}")
     create_bridge(name)
     add_cidr_to_bridge(name, cidr)
     bring_bridge_up(name)
     allow_intra_bridge_forwarding(name)
     enable_forwarding_between_bridge_and_external_interface(name)
-    print(f"── VPC {name} ready ──\n")
+    add_vpc_to_state(name, cidr)
+    print(f"{BOLD}{MAGENTA}── VPC {name} ready ──{RESET}\n")
 
 def create_subnet(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr=None):
     print(f"\n── Creating subnet: {subnet_name} ({cidr}) in VPC {vpc_name} ──")
+    if get_vpc_from_state(vpc_name) is None:
+        print(f"{RED}VPC {vpc_name} does not exist. Create it first with create-vpc.{RESET}")
+        return
     create_namespace(vpc_name, subnet_name, cidr)
     create_veth_pair(vpc_name, subnet_name)
     connect_veth_to_bridge(vpc_name, subnet_name)
@@ -55,6 +65,7 @@ def create_subnet(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr=Non
     if gateway_cidr:
         configure_default_route(vpc_name, subnet_name, gateway_cidr)
         add_default_route_to_bridge(vpc_name, gateway_cidr)
+    add_subnet_to_state(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr)
     print(f"── Subnet {vpc_name}_ns_{subnet_name} ready ──\n")
 
 def delete_vpc(vpc_name):
@@ -103,6 +114,7 @@ def enable_public_subnet(public_subnet_cidr, subnet_name=None, test_ip=None):
         test_public_subnet_connectivity(subnet_name, test_ip)
     else:
         configure_ip_masquerading(public_subnet_cidr)
+    set_subnet_type(public_subnet_cidr, "public")
     print(f"── Public subnet with CIDR {public_subnet_cidr} enabled ──\n")
 
 def enable_private_subnet(private_subnet_cidr, subnet_name=None, test_ip=None):
@@ -112,6 +124,7 @@ def enable_private_subnet(private_subnet_cidr, subnet_name=None, test_ip=None):
         test_private_subnet_connectivity(subnet_name, test_ip)
     else:
         disable_ip_masquerading(private_subnet_cidr)
+    set_subnet_type(private_subnet_cidr, "private")
     print(f"── Private subnet with CIDR {private_subnet_cidr} enabled ──\n")
 
 def automating_server_deployment(vpc_name, subnet_name, port):
@@ -186,6 +199,7 @@ def main():
     group.add_argument("--subnet", help="Name of the subnet to delete")
  
     args = parser.parse_args()
+    setup_logging(sys.argv[1:])
  
     if args.command == "create-vpc":
         create_vpc(args.name, args.cidr)

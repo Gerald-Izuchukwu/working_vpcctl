@@ -1,55 +1,206 @@
 from os import name
+import os
 import re
+import sys
+import json
 import subprocess
+from datetime import datetime
 
-# import vpc
+from colors import GREEN, RED, YELLOW, CYAN, BOLD, RESET, WHITE, MAGENTA, BLUE
+
+
+## STATE & LOGGING
+
+# Both files live next to the script, so they are inside the mounted /workspace in Docker
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE_DIR, "vpcctl_state.json")
+LOG_FILE = os.path.join(BASE_DIR, "vpcctl.log")
+
+ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m')
+
+
+class _TeeToLogFile:
+    """Wraps sys.stdout: every print goes to the terminal (with colors)
+    and to the log file (timestamped, colors stripped)."""
+
+    def __init__(self, terminal, log_path):
+        self.terminal = terminal
+        self.log = open(log_path, "a")
+        self._partial_line = ""
+
+    def write(self, text):
+        self.terminal.write(text)
+        self._partial_line += ANSI_ESCAPE.sub("", text)
+        while "\n" in self._partial_line:
+            line, self._partial_line = self._partial_line.split("\n", 1)
+            if line.strip():
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self.log.write(f"[{timestamp}] {line}\n")
+        self.log.flush()
+
+    def flush(self):
+        self.terminal.flush()
+        self.log.flush()
+
+
+def setup_logging(argv):
+    """Send all output to the terminal and to vpcctl.log, and record the command that was run."""
+    if isinstance(sys.stdout, _TeeToLogFile):
+        return
+    sys.stdout = _TeeToLogFile(sys.stdout, LOG_FILE)
+    sys.stdout.log.write(f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ===== vpcctl {' '.join(argv)} =====\n")
+    sys.stdout.log.flush()
+
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return {"vpcs": {}}
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except json.JSONDecodeError:
+        print(f"{RED}State file {STATE_FILE} is corrupted — starting with an empty state.{RESET}")
+        return {"vpcs": {}}
+
+
+def save_state(state):
+    # write to a temp file first, then rename, so a crash never leaves a half-written state file
+    tmp_file = STATE_FILE + ".tmp"
+    with open(tmp_file, "w") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp_file, STATE_FILE)
+
+
+def get_vpc_from_state(vpc_name):
+    return load_state()["vpcs"].get(vpc_name)
+
+
+def add_vpc_to_state(vpc_name, cidr):
+    state = load_state()
+    if vpc_name in state["vpcs"]:
+        print(f"{YELLOW}VPC {vpc_name} already recorded in state.{RESET}")
+        return
+    state["vpcs"][vpc_name] = {
+        "cidr": cidr,
+        "bridge": f"br_{vpc_name}",
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "subnets": {},
+        "iptables_rules": [],
+        "peerings": [],
+    }
+    save_state(state)
+    print(f"{CYAN}State: VPC {vpc_name} ({cidr}) recorded.{RESET}")
+
+
+def remove_vpc_from_state(vpc_name):
+    state = load_state()
+    if state["vpcs"].pop(vpc_name, None) is None:
+        print(f"{YELLOW}VPC {vpc_name} not found in state.{RESET}")
+        return
+    save_state(state)
+    print(f"{CYAN}State: VPC {vpc_name} removed.{RESET}")
+
+
+def add_subnet_to_state(vpc_name, subnet_name, cidr, ip, gateway_cidr):
+    state = load_state()
+    vpc = state["vpcs"].get(vpc_name)
+    if vpc is None:
+        print(f"{RED}State: VPC {vpc_name} not found — create the VPC first.{RESET}")
+        return
+    if subnet_name in vpc["subnets"]:
+        print(f"{YELLOW}Subnet {subnet_name} already recorded in VPC {vpc_name}.{RESET}")
+        return
+    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
+    vpc["subnets"][subnet_name] = {
+        "cidr": cidr,
+        "ip": ip,
+        "gateway": gateway_cidr,
+        "namespace": f"{vpc_name}_ns_{subnet_name}",
+        "veth_br": f"{vpc_shortname}veth_{subnet_shortname}br",
+        "veth_ns": f"{vpc_shortname}veth_{subnet_shortname}ns",
+        "type": "private",  # becomes "public" when enable-public-subnet is run
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    save_state(state)
+    print(f"{CYAN}State: subnet {subnet_name} ({cidr}) recorded under VPC {vpc_name}.{RESET}")
+
+
+def remove_subnet_from_state(vpc_name, subnet_name):
+    state = load_state()
+    vpc = state["vpcs"].get(vpc_name)
+    if vpc is None or vpc["subnets"].pop(subnet_name, None) is None:
+        print(f"{YELLOW}Subnet {subnet_name} not found in VPC {vpc_name} state.{RESET}")
+        return
+    save_state(state)
+    print(f"{CYAN}State: subnet {subnet_name} removed from VPC {vpc_name}.{RESET}")
+
+
+def find_subnet_by_cidr(cidr):
+    """Returns (vpc_name, subnet_name) for the subnet with this CIDR, or (None, None)."""
+    for vpc_name, vpc in load_state()["vpcs"].items():
+        for subnet_name, subnet in vpc["subnets"].items():
+            if subnet["cidr"] == cidr:
+                return vpc_name, subnet_name
+    return None, None
+
+
+def set_subnet_type(cidr, subnet_type):
+    """Mark a subnet as 'public' or 'private' in state, looked up by its CIDR."""
+    state = load_state()
+    vpc_name, subnet_name = find_subnet_by_cidr(cidr)
+    if vpc_name is None:
+        print(f"{YELLOW}State: no subnet with CIDR {cidr} found — type not recorded.{RESET}")
+        return
+    state["vpcs"][vpc_name]["subnets"][subnet_name]["type"] = subnet_type
+    save_state(state)
+    print(f"{CYAN}State: subnet {subnet_name} in VPC {vpc_name} marked {subnet_type}.{RESET}")
+
+
 def create_bridge(name):
     check = subprocess.run(["ip", "link", "show", f"br_{name}"], capture_output=True, text=True)
     if check.returncode == 0:
-        print(f"Bridge br_{name} already exists.")
+        print(f"{YELLOW}Bridge br_{name} already exists.{RESET}")
         return
 
     else:
         result = subprocess.run(["ip", "link", "add", "name", f"br_{name}", "type", "bridge"], capture_output=True, text=True)
 
         if result.returncode != 0:
-            print(f"Error creating bridge br_{name}")
+            print(f"{RED}Error creating bridge br_{name}{RESET}")
             print(result.stderr.strip())
             return
-        
-
-        print(f"Bridge br_{name} created.")
+        print(f"{GREEN}Bridge {BLUE}br_{name}{RESET} {GREEN}created.{RESET}")
 
 def add_cidr_to_bridge(name, cidr):
     check = subprocess.run(["ip", "addr", "show", f"br_{name}"], capture_output=True, text=True)
     if check.returncode == 0 and "inet " in check.stdout:
-        print(f"Bridge br_{name} already has an IP address.")
+        print(f"{YELLOW}Bridge br_{name} already has an IP address.{RESET}")
         return
 
     else:
         result = subprocess.run(["ip", "addr", "add", cidr, "dev", f"br_{name}"], capture_output=True, text=True)
 
         if result.returncode != 0:
-            print("Failed to add ip addr to the bridge")
+            print(f"{RED}Failed to add IP address to bridge br_{name}{RESET}")
             print(result.stderr.strip())
             return
         
-        print(f"Bridge br_{name} now has IP {cidr}")
+        print(f"{GREEN}Bridge br_{name} now has IP {BLUE}{cidr}{RESET}")
 
 def bring_bridge_up(name):
     result = subprocess.run(["ip", "link", "set", "dev", f"br_{name}", "up"], capture_output=True, text=True)
 
     if result.returncode != 0:
-        print(f"Error bringing bridge br_{name} up")
+        print(f"{RED}Error bringing bridge br_{name} up{RESET}")
         print(result.stderr.strip())
         return
     
-    print(f"Bridge br_{name} is now up.")
+    print(f"{GREEN}Bridge br_{name} is now up.{RESET}")
 
 def create_namespace(vpc_name, subnet_name, cidr):
     check = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
     if check.returncode == 0 and f"{vpc_name}_ns_{subnet_name}" in check.stdout:
-        print(f"Network namespace {vpc_name}_ns_{subnet_name} already exists.")
+        print(f"{YELLOW}Network namespace {vpc_name}_ns_{subnet_name} already exists.{RESET}")
         return
     
     else:
@@ -59,11 +210,11 @@ def create_namespace(vpc_name, subnet_name, cidr):
         result = subprocess.run(["ip", "netns", "add", f"{vpc_name}_ns_{subnet_name}"], capture_output=True, text=True)
 
         if result.returncode != 0:
-            print(f"Error creating network namespace {vpc_name}_ns_{subnet_name}")
+            print(f"{RED}Error creating network namespace {vpc_name}_ns_{subnet_name}{RESET}")
             print(result.stderr.strip())
             return
 
-        print(f"Network namespace {vpc_name}_ns_{subnet_name} created.")
+        print(f"{GREEN}Network namespace {vpc_name}_ns_{subnet_name} created.{RESET}")
 
 def create_short_name(vpc_name, subnet_name):
     vpc_shortname = vpc_name.split()[0][0:3] + vpc_name.split()[-1][-1]
@@ -226,39 +377,39 @@ def allow_intra_bridge_forwarding(vpc_name):
     # Allow forwarding between interfaces on the same bridge
     result = subprocess.run(["iptables", "-I", "FORWARD", "-i", f"br_{vpc_name}", "-o", f"br_{vpc_name}", "-j", "ACCEPT"], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error allowing intra-bridge forwarding for br_{vpc_name}")
+        print(f"{RED}Error allowing intra-bridge forwarding for br_{vpc_name}{RESET}")
         print(result.stderr.strip())
     else:
-        print(f"Intra-bridge forwarding allowed for br_{vpc_name}")
+        print(f"{GREEN}Intra-bridge forwarding allowed for br_{vpc_name}{RESET}")
 
 def identify_host_internet_facing_interface():
     result = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True)
     if result.returncode != 0:
-        print("Error identifying host's internet-facing interface")
+        print(f"{RED}Error identifying host's internet-facing interface{RESET}")
         print(result.stderr.strip())
         return None
     else:
         default_route = result.stdout.strip()
         if default_route:
             interface = default_route.split()[4]  # The interface is typically the 5th word in the output
-            print(f"Host's internet-facing interface identified: {interface}")
+            print(f"{GREEN}Host's internet-facing interface identified: {BLUE}{interface}{RESET}")
             return interface
         else:
-            print("No default route found. Cannot identify internet-facing interface.")
+            print(f"{YELLOW}No default route found. Cannot identify internet-facing interface.{RESET}")
             return None
     
 def configure_ip_masquerading(public_subnet_cidr):
     # Enable IP masquerading for the specified subnet
     host_interface = identify_host_internet_facing_interface()
     if not host_interface:
-        print("Cannot configure IP masquerading without identifying the host's internet-facing interface.")
+        print(f"{RED}Cannot configure IP masquerading without identifying the host's internet-facing interface.{RESET}")
         return
     result = subprocess.run(["iptables", "-t", "nat", "-A", "POSTROUTING", "-s", public_subnet_cidr, "-o", host_interface, "-j", "MASQUERADE"], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error configuring IP masquerading for {public_subnet_cidr} via {host_interface}")
+        print(f"{RED}Error configuring IP masquerading for {public_subnet_cidr} via {host_interface}{RESET}")
         print(result.stderr.strip())
     else:
-        print(f"IP masquerading configured for {public_subnet_cidr} via {host_interface}")
+        print(f"{GREEN}IP masquerading configured for {public_subnet_cidr} via {host_interface}{RESET}")
 
 def enable_forwarding_between_bridge_and_external_interface(bridge_name):
     host_interface = identify_host_internet_facing_interface()
@@ -271,13 +422,13 @@ def enable_forwarding_between_bridge_and_external_interface(bridge_name):
 
 
     if result1.returncode != 0 or result2.returncode != 0:
-        print(f"Error enabling forwarding between bridge {bridge_name} and interface {host_interface}")
+        print(f"{RED}Error enabling forwarding between bridge {bridge_name} and interface {host_interface}{RESET}")
         if result1.returncode != 0:
             print(result1.stderr.strip())
         if result2.returncode != 0:
             print(result2.stderr.strip())
     else:
-        print(f"Forwarding enabled between bridge {bridge_name} and interface {host_interface}")
+        print(f"{GREEN}Forwarding enabled between bridge {bridge_name} and interface {host_interface}{RESET}")
 
 def disable_ip_masquerading(subnet_cidr):
     host_interface = identify_host_internet_facing_interface()

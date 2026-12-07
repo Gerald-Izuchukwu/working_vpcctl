@@ -1,3 +1,6 @@
 h*
 __*
 vpcctl.yaml
+vpcctl_state.json
+vpcctl_state.json.tmp
+vpcctl.log
