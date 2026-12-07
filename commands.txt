@@ -290,3 +290,32 @@ python3 -c "import json; print(json.dumps(json.load(open('vpcctl_state.json'))['
 
 # remove the security group (everything allowed again); deleting the subnet also removes it
 python3 vpc.py remove-policy --cidr 10.1.1.0/24
+
+
+#inspection, validation, automation (step 7)
+# veth names are now vb<hash>/vn<hash> (subnets) and pv<hash>a/b (peerings): unique for any names and
+# always within Linux's 15-character limit. The manual "ip link del vpc1veth_..." lines near the top
+# of this file no longer apply — use ./cleanup.sh (or delete --all) instead.
+# VPC names: 1-12 letters/digits/'-'. Subnet names: 1-40 letters/digits/'-'.
+# create-subnet now checks the CIDR is inside the VPC and does not overlap another subnet, and that
+# first_usable_ip / gateway_cidr are inside the subnet with the same prefix. Re-running it is quiet.
+
+# inspect (not written to the log)
+python3 vpc.py list                     # one line per VPC
+python3 vpc.py show --vpc vpc1          # subnets, listening ports, security groups, peerings, rules (✓ present / ✗ missing)
+python3 vpc.py show                     # every VPC
+
+# INTERNET_INTERFACE: pick the host interface used for NAT (default: detected from the default route)
+ip -br link
+python3 vpc.py create-vpc --name vpc3 --cidr 10.3.0.0/16 --interface eth0
+
+# web server: serves a page naming its subnet, reports URL + PID, refuses unknown subnets / duplicate ports
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet1 --port 8080
+
+# automation
+make help
+make deps        # install iproute2, iptables, ping, curl (Debian/Ubuntu)
+make check       # python files compile
+make demo        # every scenario from the brief with ✅/❌, ends with cleanup (same as: ./demo.sh)
+DEMO_PAUSE=3 ./demo.sh     # slower, for recording
+make list / make show / make clean

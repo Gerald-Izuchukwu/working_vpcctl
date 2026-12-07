@@ -35,6 +35,8 @@ from vpc_lib import (
     remove_security_group,
     set_subnet_security_group,
     test_port_access,
+    print_vpc_list,
+    print_vpc_details,
     block_host_access,
     allow_host_access,
     test_connectivity_between_subnets,
@@ -62,7 +64,10 @@ from vpc_lib import (
     remove_vpc_from_state,
     remove_subnet_from_state,
     load_state,
-    create_short_name,
+    subnet_veth_names,
+    validate_vpc_config,
+    validate_subnet_config,
+    identify_host_internet_facing_interface,
     remove_vpc_iptables_rules,
     purge_leftover_iptables_rules,
     namespace_exists,
@@ -77,43 +82,66 @@ from vpc_lib import (
     get_bridge_cidr,
 )
 
-def create_vpc(name, cidr):
+def _print_errors(errors):
+    for error in errors:
+        print(f"{RED}{error}{RESET}")
+
+def create_vpc(name, cidr, interface=None):
     print(f"\n{BOLD}{WHITE}── Creating VPC: {name} ({cidr}) ──{RESET}")
+    errors = validate_vpc_config(name, cidr)
+    if errors:
+        return _print_errors(errors)
+    existing = get_vpc_from_state(name)
+    if existing and existing["cidr"] != cidr:
+        return _print_errors([f"VPC {name} already exists with CIDR {existing['cidr']} — delete it first to change it."])
+    if existing and interface and existing.get("interface") and existing["interface"] != interface:
+        return _print_errors([f"VPC {name} already uses interface {existing['interface']} — delete it first to change it."])
     overlapping = find_overlapping_vpc(name, cidr)
     if overlapping:
-        print(f"{RED}CIDR {cidr} overlaps VPC {overlapping} ({get_vpc_from_state(overlapping)['cidr']}). VPCs must not overlap.{RESET}")
-        return
+        return _print_errors([f"CIDR {cidr} overlaps VPC {overlapping} ({get_vpc_from_state(overlapping)['cidr']}). VPCs must not overlap."])
+    if interface and not link_exists(interface):
+        return _print_errors([f"Interface {interface} does not exist on this host (see: ip -br link)."])
+    if not interface:
+        interface = (existing or {}).get("interface") or identify_host_internet_facing_interface()
+
     enable_ip_forwarding()
-    create_bridge(name)
+    if not create_bridge(name):
+        return _print_errors([f"VPC {name} was not created."])
     pin_bridge_mac(name)
-    add_vpc_to_state(name, cidr)
+    add_vpc_to_state(name, cidr, interface)
     add_cidr_to_bridge(name, cidr)
     bring_bridge_up(name)
     allow_intra_bridge_forwarding(name)
     isolate_vpc(name, cidr)
     enable_forwarding_between_bridge_and_external_interface(name)
-    print(f"{BOLD}{MAGENTA}── VPC {name} ready ──{RESET}\n")
+    print(f"{BOLD}{MAGENTA}── VPC {name} ready (internet via {interface or 'none'}) ──{RESET}\n")
 
-def create_subnet(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr=None):
+def create_subnet(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr):
     print(f"\n── Creating subnet: {subnet_name} ({cidr}) in VPC {vpc_name} ──")
-    if get_vpc_from_state(vpc_name) is None:
-        print(f"{RED}VPC {vpc_name} does not exist. Create it first with create-vpc.{RESET}")
-        return
-    create_namespace(vpc_name, subnet_name, cidr)
-    create_veth_pair(vpc_name, subnet_name)
-    connect_veth_to_bridge(vpc_name, subnet_name)
-    bring_veth_peer_connected_to_bridge_up(vpc_name, subnet_name)
-    connect_veth_peer_to_namespace(vpc_name, subnet_name)
-    bring_veth_peer_ns_up(vpc_name, subnet_name)
-    assign_ip_to_veth_peer_ns(vpc_name, subnet_name, first_usable_ip)
-    if gateway_cidr:
-        configure_default_route(vpc_name, subnet_name, gateway_cidr)
-        add_default_route_to_bridge(vpc_name, gateway_cidr)
+    errors = validate_subnet_config(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr)
+    if errors:
+        return _print_errors(errors)
+
+    steps = [
+        lambda: create_namespace(vpc_name, subnet_name, cidr),
+        lambda: create_veth_pair(vpc_name, subnet_name),
+        lambda: connect_veth_to_bridge(vpc_name, subnet_name),
+        lambda: bring_veth_peer_connected_to_bridge_up(vpc_name, subnet_name),
+        lambda: connect_veth_peer_to_namespace(vpc_name, subnet_name),
+        lambda: bring_veth_peer_ns_up(vpc_name, subnet_name),
+        lambda: assign_ip_to_veth_peer_ns(vpc_name, subnet_name, first_usable_ip),
+        lambda: add_default_route_to_bridge(vpc_name, gateway_cidr),
+        lambda: configure_default_route(vpc_name, subnet_name, gateway_cidr),
+    ]
+    for step in steps:
+        if not step():
+            # nothing is recorded, so a half-built subnet never looks finished; delete cleans up what was made
+            return _print_errors([f"Subnet {subnet_name} was not created. Clean up any partial resources with: delete --vpc {vpc_name} --subnet {subnet_name}"])
+
     add_subnet_to_state(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr)
     # new subnets are private: the host cannot open connections into them until enable-public-subnet
     # (re-running create-subnet on a subnet that was made public leaves it public)
-    subnet = get_vpc_from_state(vpc_name)["subnets"].get(subnet_name)
-    if subnet and subnet["type"] == "private":
+    if get_vpc_from_state(vpc_name)["subnets"][subnet_name]["type"] == "private":
         block_host_access(cidr)
     print(f"── Subnet {vpc_name}_ns_{subnet_name} ready ──\n")
 
@@ -123,9 +151,8 @@ def delete_subnet(vpc_name, subnet_name):
     subnet = vpc["subnets"].get(subnet_name) if vpc else None
 
     # fall back to the naming convention if the subnet was created before state tracking
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
     ns_name = subnet["namespace"] if subnet else f"{vpc_name}_ns_{subnet_name}"
-    veth_br = subnet["veth_br"] if subnet else f"{vpc_shortname}veth_{subnet_shortname}br"
+    veth_br = subnet["veth_br"] if subnet else subnet_veth_names(vpc_name, subnet_name)[0]
 
     if subnet is None and not namespace_exists(ns_name):
         print(f"{YELLOW}Subnet {subnet_name} does not exist in VPC {vpc_name} — nothing to delete.{RESET}")
@@ -253,6 +280,15 @@ def test_port(from_subnet, target_ip, port, expect=None):
     test_port_access(from_subnet, target_ip, port, expect)
     print(f"── Port test completed ──\n")
 
+def list_vpcs():
+    print_vpc_list()
+
+def show_vpcs(vpc_name=None):
+    for name in [vpc_name] if vpc_name else list(load_state()["vpcs"]):
+        print_vpc_details(name)
+    if not vpc_name and not load_state()["vpcs"]:
+        print("No VPCs.")
+
 def automating_server_deployment(vpc_name, subnet_name, port):
     deploy_webserver(vpc_name, subnet_name, port)
 
@@ -335,6 +371,7 @@ def main():
     p_create_vpc = subparsers.add_parser("create-vpc", help="Create a VPC (bridge)")
     p_create_vpc.add_argument("--name", required=True, help="VPC name (e.g. vpc1)")
     p_create_vpc.add_argument("--cidr", required=True, help="VPC CIDR (e.g. 10.0.0.0/16)")
+    p_create_vpc.add_argument("--interface", help="Host interface for internet access (INTERNET_INTERFACE); default: detected from the default route")
  
     # create-subnet
     p_create_subnet = subparsers.add_parser("create-subnet", help="Create a subnet inside a VPC")
@@ -370,10 +407,15 @@ def main():
 
     #deploy webserver
     p_deploy_webserver = subparsers.add_parser("deploy-webserver", help="Deploy a python or nginx webserver to subnet")
-    p_deploy_webserver.add_argument("--vpc_name", required=True, help="")
-    p_deploy_webserver.add_argument("--subnet_name", required=True, help="")
-    p_deploy_webserver.add_argument("--port", required=True, help="")
+    p_deploy_webserver.add_argument("--vpc_name", required=True, help="VPC the subnet belongs to (e.g. vpc1)")
+    p_deploy_webserver.add_argument("--subnet_name", required=True, help="Subnet to run the server in (e.g. subnet1)")
+    p_deploy_webserver.add_argument("--port", required=True, type=int, help="TCP port to listen on (e.g. 8080)")
 
+
+    # list / show
+    subparsers.add_parser("list", help="List all VPCs")
+    p_show = subparsers.add_parser("show", help="Show everything about a VPC (or all VPCs), checked live")
+    p_show.add_argument("--vpc", help="VPC name (default: all VPCs)")
 
     # apply-policy
     p_apply = subparsers.add_parser("apply-policy", help="Apply security group rules from a JSON policy file")
@@ -412,10 +454,11 @@ def main():
     args = parser.parse_args()
     if args.command == "delete" and not args.all and not args.vpc:
         parser.error("delete needs --vpc NAME, --vpc NAME --subnet NAME, or --all")
-    setup_logging(sys.argv[1:])
+    if args.command not in ("list", "show"):   # read-only commands are not logged
+        setup_logging(sys.argv[1:])
  
     if args.command == "create-vpc":
-        create_vpc(args.name, args.cidr)
+        create_vpc(args.name, args.cidr, args.interface)
  
     elif args.command == "create-subnet":
         create_subnet(
@@ -441,6 +484,12 @@ def main():
     elif args.command == "deploy-webserver":
         automating_server_deployment(vpc_name=args.vpc_name, subnet_name=args.subnet_name, port=args.port)
  
+    elif args.command == "list":
+        list_vpcs()
+
+    elif args.command == "show":
+        show_vpcs(args.vpc)
+
     elif args.command == "apply-policy":
         apply_policy(args.file)
 

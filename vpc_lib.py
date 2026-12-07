@@ -4,7 +4,9 @@ import re
 import sys
 import json
 import shlex
+import hashlib
 import ipaddress
+import time
 import subprocess
 from datetime import datetime
 
@@ -79,7 +81,7 @@ def get_vpc_from_state(vpc_name):
     return load_state()["vpcs"].get(vpc_name)
 
 
-def add_vpc_to_state(vpc_name, cidr):
+def add_vpc_to_state(vpc_name, cidr, interface=None):
     state = load_state()
     if vpc_name in state["vpcs"]:
         print(f"{YELLOW}VPC {vpc_name} already recorded in state.{RESET}")
@@ -87,6 +89,7 @@ def add_vpc_to_state(vpc_name, cidr):
     state["vpcs"][vpc_name] = {
         "cidr": cidr,
         "bridge": f"br_{vpc_name}",
+        "interface": interface,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "subnets": {},
         "iptables_rules": [],
@@ -113,14 +116,14 @@ def add_subnet_to_state(vpc_name, subnet_name, cidr, ip, gateway_cidr):
     if subnet_name in vpc["subnets"]:
         print(f"{YELLOW}Subnet {subnet_name} already recorded in VPC {vpc_name}.{RESET}")
         return
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
+    veth_br, veth_ns = subnet_veth_names(vpc_name, subnet_name)
     vpc["subnets"][subnet_name] = {
         "cidr": cidr,
         "ip": ip,
         "gateway": gateway_cidr,
         "namespace": f"{vpc_name}_ns_{subnet_name}",
-        "veth_br": f"{vpc_shortname}veth_{subnet_shortname}br",
-        "veth_ns": f"{vpc_shortname}veth_{subnet_shortname}ns",
+        "veth_br": veth_br,
+        "veth_ns": veth_ns,
         "type": "private",  # becomes "public" when enable-public-subnet is run
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
@@ -136,6 +139,65 @@ def remove_subnet_from_state(vpc_name, subnet_name):
         return
     save_state(state)
     print(f"{CYAN}State: subnet {subnet_name} removed from VPC {vpc_name}.{RESET}")
+
+
+VPC_NAME_PATTERN = re.compile(r"[A-Za-z0-9-]{1,12}")      # bridge br_<name> must fit 15 characters
+SUBNET_NAME_PATTERN = re.compile(r"[A-Za-z0-9-]{1,40}")
+
+
+def validate_vpc_config(vpc_name, cidr):
+    """Problems with a create-vpc request (empty list = fine)."""
+    errors = []
+    if not VPC_NAME_PATTERN.fullmatch(vpc_name):
+        errors.append(f"VPC name {vpc_name!r} must be 1-12 letters, digits or '-' (the bridge br_<name> must fit Linux's 15-character limit)")
+    try:
+        net = ipaddress.ip_network(cidr, strict=True)
+        if net.version != 4:
+            errors.append(f"{cidr} is not an IPv4 CIDR")
+    except ValueError:
+        errors.append(f"{cidr} is not a valid network CIDR (use the network address, e.g. 10.1.0.0/16)")
+    return errors
+
+
+def validate_subnet_config(vpc_name, subnet_name, cidr, ip_cidr, gateway_cidr):
+    """Problems with a create-subnet request (empty list = fine)."""
+    errors = []
+    vpc = get_vpc_from_state(vpc_name)
+    if vpc is None:
+        return [f"VPC {vpc_name} does not exist. Create it first with create-vpc."]
+    if not SUBNET_NAME_PATTERN.fullmatch(subnet_name):
+        errors.append(f"Subnet name {subnet_name!r} must be 1-40 letters, digits or '-'")
+    try:
+        net = ipaddress.ip_network(cidr, strict=True)
+    except ValueError:
+        return errors + [f"{cidr} is not a valid network CIDR (use the network address, e.g. 10.1.1.0/24)"]
+    if not net.subnet_of(ipaddress.ip_network(vpc["cidr"], strict=False)):
+        errors.append(f"Subnet {cidr} is not inside VPC {vpc_name} ({vpc['cidr']})")
+
+    existing = vpc["subnets"].get(subnet_name)
+    if existing and (existing["cidr"], existing["ip"], existing["gateway"]) != (cidr, ip_cidr, gateway_cidr):
+        errors.append(f"Subnet {subnet_name} already exists with different settings ({existing['cidr']}, IP {existing['ip']}, gateway {existing['gateway']}) — delete it first to change them")
+    for other_name, other in vpc["subnets"].items():
+        if other_name != subnet_name and net.overlaps(ipaddress.ip_network(other["cidr"])):
+            errors.append(f"Subnet {cidr} overlaps subnet {other_name} ({other['cidr']}) — subnet CIDRs must be unique")
+
+    addresses = {}
+    for label, value in (("first_usable_ip", ip_cidr), ("gateway_cidr", gateway_cidr)):
+        try:
+            interface = ipaddress.ip_interface(value)
+        except ValueError:
+            errors.append(f"{label} {value!r} is not a valid IP with prefix (e.g. 10.1.1.10/24)")
+            continue
+        if "/" not in value or interface.network.prefixlen != net.prefixlen:
+            errors.append(f"{label} {value} must carry the subnet's prefix /{net.prefixlen}")
+        if interface.ip not in net:
+            errors.append(f"{label} {value} is not inside subnet {cidr}")
+        elif net.prefixlen < 31 and interface.ip in (net.network_address, net.broadcast_address):
+            errors.append(f"{label} {value} is the subnet's network or broadcast address")
+        addresses[label] = interface.ip
+    if len(addresses) == 2 and addresses["first_usable_ip"] == addresses["gateway_cidr"]:
+        errors.append("first_usable_ip and gateway_cidr must be different addresses")
+    return errors
 
 
 def find_overlapping_vpc(vpc_name, cidr):
@@ -196,19 +258,17 @@ def remove_peering_from_state(vpc1_name, vpc2_name):
 
 
 def create_bridge(name):
-    check = subprocess.run(["ip", "link", "show", f"br_{name}"], capture_output=True, text=True)
-    if check.returncode == 0:
+    """Returns True if the bridge exists afterwards."""
+    if link_exists(f"br_{name}"):
         print(f"{YELLOW}Bridge br_{name} already exists.{RESET}")
-        return
-
-    else:
-        result = subprocess.run(["ip", "link", "add", "name", f"br_{name}", "type", "bridge"], capture_output=True, text=True)
-
-        if result.returncode != 0:
-            print(f"{RED}Error creating bridge br_{name}{RESET}")
-            print(result.stderr.strip())
-            return
-        print(f"{GREEN}Bridge {BLUE}br_{name}{RESET} {GREEN}created.{RESET}")
+        return True
+    result = subprocess.run(["ip", "link", "add", "name", f"br_{name}", "type", "bridge"], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Error creating bridge br_{name}{RESET}")
+        print(result.stderr.strip())
+        return False
+    print(f"{GREEN}Bridge {BLUE}br_{name}{RESET} {GREEN}created.{RESET}")
+    return True
 
 def pin_bridge_mac(name):
     """Give the bridge a fixed MAC address.
@@ -228,21 +288,22 @@ def pin_bridge_mac(name):
         return
     print(f"{GREEN}Bridge br_{name} MAC pinned to {BLUE}{mac}{RESET}")
 
+def _ip_on_interface(ip_cidr, interface, ns_name=None):
+    """True if this address/prefix is already on the interface (optionally inside a namespace)."""
+    cmd = (["ip", "netns", "exec", ns_name] if ns_name else []) + ["ip", "-o", "-4", "addr", "show", "dev", interface]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    return f" {ip_cidr} " in result.stdout
+
 def add_cidr_to_bridge(name, cidr):
-    check = subprocess.run(["ip", "addr", "show", f"br_{name}"], capture_output=True, text=True)
-    if check.returncode == 0 and "inet " in check.stdout:
-        print(f"{YELLOW}Bridge br_{name} already has an IP address.{RESET}")
+    if _ip_on_interface(cidr, f"br_{name}"):
+        print(f"{YELLOW}Bridge br_{name} already has IP {cidr}.{RESET}")
         return
-
-    else:
-        result = subprocess.run(["ip", "addr", "add", cidr, "dev", f"br_{name}"], capture_output=True, text=True)
-
-        if result.returncode != 0:
-            print(f"{RED}Failed to add IP address to bridge br_{name}{RESET}")
-            print(result.stderr.strip())
-            return
-        
-        print(f"{GREEN}Bridge br_{name} now has IP {BLUE}{cidr}{RESET}")
+    result = subprocess.run(["ip", "addr", "add", cidr, "dev", f"br_{name}"], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Failed to add IP address to bridge br_{name}{RESET}")
+        print(result.stderr.strip())
+        return
+    print(f"{GREEN}Bridge br_{name} now has IP {BLUE}{cidr}{RESET}")
 
 def bring_bridge_up(name):
     result = subprocess.run(["ip", "link", "set", "dev", f"br_{name}", "up"], capture_output=True, text=True)
@@ -251,134 +312,134 @@ def bring_bridge_up(name):
         print(f"{RED}Error bringing bridge br_{name} up{RESET}")
         print(result.stderr.strip())
         return
-    
+
     print(f"{GREEN}Bridge br_{name} is now up.{RESET}")
 
 def create_namespace(vpc_name, subnet_name, cidr):
-    check = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-    if check.returncode == 0 and f"{vpc_name}_ns_{subnet_name}" in check.stdout:
-        print(f"{YELLOW}Network namespace {vpc_name}_ns_{subnet_name} already exists.{RESET}")
-        return
-    
-    else:
-        print(f"Creating subnet {subnet_name} with CIDR {cidr}")
+    """Returns True if the namespace exists afterwards."""
+    ns_name = f"{vpc_name}_ns_{subnet_name}"
+    if namespace_exists(ns_name):   # exact match (vpc1_ns_subnet1 is not vpc1_ns_subnet10)
+        print(f"{YELLOW}Network namespace {ns_name} already exists.{RESET}")
+        return True
+    print(f"Creating subnet {subnet_name} with CIDR {cidr}")
+    result = subprocess.run(["ip", "netns", "add", ns_name], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Error creating network namespace {ns_name}{RESET}")
+        print(result.stderr.strip())
+        return False
+    print(f"{GREEN}Network namespace {ns_name} created.{RESET}")
+    return True
 
-    
-        result = subprocess.run(["ip", "netns", "add", f"{vpc_name}_ns_{subnet_name}"], capture_output=True, text=True)
-
-        if result.returncode != 0:
-            print(f"{RED}Error creating network namespace {vpc_name}_ns_{subnet_name}{RESET}")
-            print(result.stderr.strip())
-            return
-
-        print(f"{GREEN}Network namespace {vpc_name}_ns_{subnet_name} created.{RESET}")
-
-def create_short_name(vpc_name, subnet_name):
-    vpc_shortname = vpc_name.split()[0][0:3] + vpc_name.split()[-1][-1]
-    subnet_shortname = subnet_name.split()[0][0:3] + subnet_name.split()[-1][-1]
-    return vpc_shortname, subnet_shortname
+def subnet_veth_names(vpc_name, subnet_name):
+    """Names of the subnet's veth ends: (bridge side, namespace side).
+    Built from a short hash of 'vpc/subnet' so they are unique for every subnet and always fit
+    the 15-character interface-name limit, whatever the VPC and subnet are called."""
+    digest = hashlib.sha1(f"{vpc_name}/{subnet_name}".encode()).hexdigest()[:10]
+    return f"vb{digest}", f"vn{digest}"
 
 def create_veth_pair(vpc_name, subnet_name):
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)  
-    subnet_shortname = subnet_name.split()[0][0:3] + subnet_name.split()[-1][-1]
-    check = subprocess.run(["ip", "link", "show", f"{vpc_shortname}veth_{subnet_shortname}br"], capture_output=True, text=True)
-    if check.returncode == 0:
-        print(f"Veth pair {vpc_shortname}veth_{subnet_shortname}br and {vpc_shortname}veth_{subnet_shortname}ns already exists.")
-        return vpc_shortname, subnet_shortname
-
-    else:
-        result = subprocess.run(["ip", "link", "add", f"{vpc_shortname}veth_{subnet_shortname}br", "type", "veth", "peer", "name", f"{vpc_shortname}veth_{subnet_shortname}ns"], capture_output=True, text=True)
-
-        if result.returncode != 0:
-            print(f"Error creating veth pair {vpc_shortname}veth_{subnet_shortname}br and {vpc_shortname}veth_{subnet_shortname}ns")
-            print(result.stderr.strip())
-            return vpc_shortname, subnet_shortname
-
-        print(f"Veth pair {vpc_shortname}veth_{subnet_shortname}br and {vpc_shortname}veth_{subnet_shortname}ns created.")
+    """Returns True if the veth pair exists afterwards (either end may already be inside the namespace)."""
+    veth_br, veth_ns = subnet_veth_names(vpc_name, subnet_name)
+    if link_exists(veth_br):
+        print(f"{YELLOW}Veth pair {veth_br} <-> {veth_ns} already exists.{RESET}")
+        return True
+    result = subprocess.run(["ip", "link", "add", veth_br, "type", "veth", "peer", "name", veth_ns], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Error creating veth pair {veth_br} <-> {veth_ns}{RESET}")
+        print(result.stderr.strip())
+        return False
+    print(f"{GREEN}Veth pair {BLUE}{veth_br}{RESET} <-> {BLUE}{veth_ns}{RESET} {GREEN}created.{RESET}")
+    return True
 
 def connect_veth_to_bridge(vpc_name, subnet_name):
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
-    check = subprocess.run(["bridge", "link", "show"], capture_output=True, text=True)
-    if check.returncode == 0 and f"{vpc_shortname}veth_{subnet_shortname}br" in check.stdout:
-        print(f"Veth {vpc_shortname}veth_{subnet_shortname}br is already connected to bridge br_{vpc_name}.")
-        return
-    
-    
-    else:
-        result = subprocess.run(["ip", "link", "set", f"{vpc_shortname}veth_{subnet_shortname}br", "master", f"br_{vpc_shortname}"], capture_output=True, text=True)
-
-        if result.returncode != 0:
-            print(f"Error connecting {vpc_shortname}veth_{subnet_shortname}br to bridge br_{vpc_shortname}")
-            print(result.stderr.strip())
-            return
-
-        print(f"Veth {vpc_shortname}veth_{subnet_shortname}br connected to bridge br_{vpc_shortname}.")
+    veth_br, _ = subnet_veth_names(vpc_name, subnet_name)
+    master = f"/sys/class/net/{veth_br}/master"
+    if os.path.exists(master) and os.path.basename(os.readlink(master)) == f"br_{vpc_name}":
+        print(f"{YELLOW}Veth {veth_br} is already connected to bridge br_{vpc_name}.{RESET}")
+        return True
+    result = subprocess.run(["ip", "link", "set", veth_br, "master", f"br_{vpc_name}"], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Error connecting {veth_br} to bridge br_{vpc_name}{RESET}")
+        print(result.stderr.strip())
+        return False
+    print(f"{GREEN}Veth {veth_br} connected to bridge br_{vpc_name}.{RESET}")
+    return True
 
 def bring_veth_peer_connected_to_bridge_up(vpc_name, subnet_name):
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
-    result = subprocess.run(["ip", "link", "set", f"{vpc_shortname}veth_{subnet_shortname}br", "up"], capture_output=True, text=True)
-
+    veth_br, _ = subnet_veth_names(vpc_name, subnet_name)
+    result = subprocess.run(["ip", "link", "set", veth_br, "up"], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error bringing {vpc_shortname}veth_{subnet_shortname}br up")
+        print(f"{RED}Error bringing {veth_br} up{RESET}")
         print(result.stderr.strip())
-        return
-
-    print(f"Veth {vpc_shortname}veth_{subnet_shortname}br is now up.")
+        return False
+    print(f"{GREEN}Veth {veth_br} is now up.{RESET}")
+    return True
 
 def connect_veth_peer_to_namespace(vpc_name, subnet_name):
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
-    result = subprocess.run(["ip", "link", "set", f"{vpc_shortname}veth_{subnet_shortname}ns", "netns", f"{vpc_name}_ns_{subnet_name}"], capture_output=True, text=True)
-
+    _, veth_ns = subnet_veth_names(vpc_name, subnet_name)
+    ns_name = f"{vpc_name}_ns_{subnet_name}"
+    inside = subprocess.run(["ip", "netns", "exec", ns_name, "ip", "link", "show", veth_ns], capture_output=True, text=True)
+    if inside.returncode == 0:
+        print(f"{YELLOW}Veth {veth_ns} is already in namespace {ns_name}.{RESET}")
+        return True
+    result = subprocess.run(["ip", "link", "set", veth_ns, "netns", ns_name], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error connecting {vpc_shortname}veth_{subnet_shortname}ns to namespace {vpc_name}_ns_{subnet_name}")
+        print(f"{RED}Error moving {veth_ns} into namespace {ns_name}{RESET}")
         print(result.stderr.strip())
-        return
-
-    print(f"Veth {vpc_shortname}veth_{subnet_shortname}ns connected to namespace {vpc_name}_ns_{subnet_name}.")
+        return False
+    print(f"{GREEN}Veth {veth_ns} moved into namespace {ns_name}.{RESET}")
+    return True
 
 def bring_veth_peer_ns_up(vpc_name, subnet_name):
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
-    result = subprocess.run(["ip", "netns", "exec", f"{vpc_name}_ns_{subnet_name}", "ip", "link", "set", f"{vpc_shortname}veth_{subnet_shortname}ns", "up"], capture_output=True, text=True)
-
-    if result.returncode != 0:
-        print(f"Error bringing {vpc_shortname}veth_{subnet_shortname}ns up in namespace {vpc_name}_ns_{subnet_name}")
-        print(result.stderr.strip())
-        return
-
-    print(f"Veth {vpc_shortname}veth_{subnet_shortname}ns is now up in namespace {vpc_name}_ns_{subnet_name}.")
+    _, veth_ns = subnet_veth_names(vpc_name, subnet_name)
+    ns_name = f"{vpc_name}_ns_{subnet_name}"
+    for interface in (veth_ns, "lo"):   # loopback too, so apps in the subnet can talk to themselves
+        result = subprocess.run(["ip", "netns", "exec", ns_name, "ip", "link", "set", interface, "up"], capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"{RED}Error bringing {interface} up in namespace {ns_name}{RESET}")
+            print(result.stderr.strip())
+            return False
+    print(f"{GREEN}Veth {veth_ns} and loopback are up in namespace {ns_name}.{RESET}")
+    return True
 
 def assign_ip_to_veth_peer_ns(vpc_name, subnet_name, cidr):
-    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
-    result = subprocess.run(["ip", "netns", "exec", f"{vpc_name}_ns_{subnet_name}", "ip", "addr", "add", cidr, "dev", f"{vpc_shortname}veth_{subnet_shortname}ns"], capture_output=True, text=True)
-
+    _, veth_ns = subnet_veth_names(vpc_name, subnet_name)
+    ns_name = f"{vpc_name}_ns_{subnet_name}"
+    if _ip_on_interface(cidr, veth_ns, ns_name):
+        print(f"{YELLOW}IP {cidr} is already on {veth_ns} in {ns_name}.{RESET}")
+        return True
+    result = subprocess.run(["ip", "netns", "exec", ns_name, "ip", "addr", "add", cidr, "dev", veth_ns], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error assigning IP {cidr} to {vpc_shortname}veth_{subnet_shortname}ns in namespace {vpc_name}_ns_{subnet_name}")
+        print(f"{RED}Error assigning IP {cidr} to {veth_ns} in namespace {ns_name}{RESET}")
         print(result.stderr.strip())
-        return
-
-    print(f"IP {cidr} assigned to {vpc_shortname}veth_{subnet_shortname}ns in namespace {vpc_name}_ns_{subnet_name}.")
+        return False
+    print(f"{GREEN}IP {BLUE}{cidr}{RESET} {GREEN}assigned to {veth_ns} in namespace {ns_name}.{RESET}")
+    return True
 
 def configure_default_route(vpc_name, subnet_name, gateway_cidr):
     gateway = gateway_cidr.split("/")[0]  # Extract the gateway IP from the CIDR
-    result = subprocess.run(["ip", "netns", "exec", f"{vpc_name}_ns_{subnet_name}", "ip", "route", "add", "default", "via", gateway], capture_output=True, text=True)
-
+    ns_name = f"{vpc_name}_ns_{subnet_name}"
+    # 'replace' adds the route, or leaves it as is if it is already there
+    result = subprocess.run(["ip", "netns", "exec", ns_name, "ip", "route", "replace", "default", "via", gateway], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error configuring default route in namespace {vpc_name}_ns_{subnet_name} via gateway {gateway}")
+        print(f"{RED}Error configuring default route in namespace {ns_name} via gateway {gateway}{RESET}")
         print(result.stderr.strip())
-        return
-
-    print(f"Default route configured in namespace {vpc_name}_ns_{subnet_name} via gateway {gateway}.")
+        return False
+    print(f"{GREEN}Default route in namespace {ns_name} via gateway {gateway}.{RESET}")
+    return True
 
 def add_default_route_to_bridge(vpc_name, gateway_cidr):
+    if _ip_on_interface(gateway_cidr, f"br_{vpc_name}"):
+        print(f"{YELLOW}Gateway {gateway_cidr} is already on bridge br_{vpc_name}.{RESET}")
+        return True
     result = subprocess.run(["ip", "addr", "add", gateway_cidr, "dev", f"br_{vpc_name}"], capture_output=True, text=True)
-
     if result.returncode != 0:
-        print(f"Error adding the CIDR {gateway_cidr} to the bridge br_{vpc_name}")
+        print(f"{RED}Error adding gateway {gateway_cidr} to bridge br_{vpc_name}{RESET}")
         print(result.stderr.strip())
-        return
-    
-    print(f"The gateway cidr {gateway_cidr} has successsfully been added to the bridge br_{vpc_name}")
- 
+        return False
+    print(f"{GREEN}Gateway {BLUE}{gateway_cidr}{RESET} {GREEN}added to bridge br_{vpc_name}.{RESET}")
+    return True
+
 ## IPTABLES RULE TRACKING
 
 def _iptables(table, action, chain, spec):
@@ -521,10 +582,10 @@ def get_bridge_cidr(vpc_name):
 
 
 def list_peering_veths():
-    """Veths that follow vpcctl's peering naming convention (p_<vpc1>_<vpc2>)."""
+    """Veths that follow vpcctl's peering naming convention (pv<hash>a / pv<hash>b; older versions used p_<vpc1>_<vpc2>)."""
     result = subprocess.run(["ip", "-o", "link", "show", "type", "veth"], capture_output=True, text=True)
     names = [line.split(":")[1].strip().split("@")[0] for line in result.stdout.splitlines() if line.strip()]
-    return [name for name in names if name.startswith("p_")]
+    return [name for name in names if name.startswith("p_") or re.fullmatch(r"pv[0-9a-f]{10}[ab]", name)]
 
 
 def stop_namespace_processes(ns_name):
@@ -607,29 +668,29 @@ def isolate_vpc(vpc_name, vpc_cidr):
     else:
         print(f"{RED}Error isolating VPC {vpc_name}{RESET}")
 
-def identify_host_internet_facing_interface():
+def identify_host_internet_facing_interface(vpc_name=None):
+    """The interface the VPC uses for internet access (INTERNET_INTERFACE).
+    A VPC remembers the interface it was created with (create-vpc --interface, or the one detected then);
+    otherwise it is detected from the host's default route."""
+    vpc = get_vpc_from_state(vpc_name) if vpc_name else None
+    if vpc and vpc.get("interface"):
+        return vpc["interface"]
     result = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True)
-    if result.returncode != 0:
-        print(f"{RED}Error identifying host's internet-facing interface{RESET}")
-        print(result.stderr.strip())
+    tokens = result.stdout.split()
+    if result.returncode != 0 or "dev" not in tokens:
+        print(f"{YELLOW}No default route found. Cannot identify internet-facing interface (use create-vpc --interface).{RESET}")
         return None
-    else:
-        default_route = result.stdout.strip()
-        if default_route:
-            interface = default_route.split()[4]  # The interface is typically the 5th word in the output
-            print(f"{GREEN}Host's internet-facing interface identified: {BLUE}{interface}{RESET}")
-            return interface
-        else:
-            print(f"{YELLOW}No default route found. Cannot identify internet-facing interface.{RESET}")
-            return None
+    interface = tokens[tokens.index("dev") + 1]   # 'default via 172.17.0.1 dev eth0 ...' or 'default dev wg0 ...'
+    print(f"{GREEN}Host's internet-facing interface identified: {BLUE}{interface}{RESET}")
+    return interface
     
 def configure_ip_masquerading(public_subnet_cidr):
     # Enable IP masquerading for the specified subnet
-    host_interface = identify_host_internet_facing_interface()
+    vpc_name, _ = find_subnet_by_cidr(public_subnet_cidr)
+    host_interface = identify_host_internet_facing_interface(vpc_name)
     if not host_interface:
         print(f"{RED}Cannot configure IP masquerading without identifying the host's internet-facing interface.{RESET}")
         return
-    vpc_name, _ = find_subnet_by_cidr(public_subnet_cidr)
     if vpc_name is None:
         print(f"{YELLOW}No subnet with CIDR {public_subnet_cidr} in state — the NAT rule will not be removed automatically on delete.{RESET}")
     if add_iptables_rule(vpc_name, "nat", "POSTROUTING", ["-s", public_subnet_cidr, "-o", host_interface, "-j", "MASQUERADE"]):
@@ -638,7 +699,7 @@ def configure_ip_masquerading(public_subnet_cidr):
         print(f"{RED}Error configuring IP masquerading for {public_subnet_cidr} via {host_interface}{RESET}")
 
 def enable_forwarding_between_bridge_and_external_interface(bridge_name):
-    host_interface = identify_host_internet_facing_interface()
+    host_interface = identify_host_internet_facing_interface(bridge_name)
     if not host_interface:
         print(f"{RED}Cannot enable forwarding without identifying the host's internet-facing interface.{RESET}")
         return
@@ -661,7 +722,7 @@ def enable_forwarding_between_bridge_and_external_interface(bridge_name):
         print(f"{RED}Error configuring internet access between bridge {bridge_name} and interface {host_interface}{RESET}")
 
 def disable_ip_masquerading(subnet_cidr):
-    host_interface = identify_host_internet_facing_interface()
+    host_interface = identify_host_internet_facing_interface(find_subnet_by_cidr(subnet_cidr)[0])
     if not host_interface:
         print(f"{RED}Cannot disable IP masquerading without identifying the host's internet-facing interface.{RESET}")
         return
@@ -677,10 +738,10 @@ def disable_ip_masquerading(subnet_cidr):
 
 def allow_subnet_internet(subnet_cidr):
     """Let one subnet send traffic to the internet (inserted at the top, above the VPC's default DROP)."""
-    host_interface = identify_host_internet_facing_interface()
     vpc_name, _ = find_subnet_by_cidr(subnet_cidr)
+    host_interface = identify_host_internet_facing_interface(vpc_name) if vpc_name else None
     if not host_interface or vpc_name is None:
-        print(f"{RED}Cannot allow internet for {subnet_cidr}: {'no internet-facing interface' if not host_interface else 'no subnet with this CIDR in state'}.{RESET}")
+        print(f"{RED}Cannot allow internet for {subnet_cidr}: {'no subnet with this CIDR in state' if vpc_name is None else 'no internet-facing interface'}.{RESET}")
         return
     spec = ["-i", f"br_{vpc_name}", "-o", host_interface, "-s", subnet_cidr, "-j", "ACCEPT"]
     if add_iptables_rule(vpc_name, "filter", "FORWARD", spec, insert=True):
@@ -688,10 +749,10 @@ def allow_subnet_internet(subnet_cidr):
 
 def block_subnet_internet(subnet_cidr):
     """Remove a subnet's internet ACCEPT so the VPC's default DROP applies to it again."""
-    host_interface = identify_host_internet_facing_interface()
     vpc_name, _ = find_subnet_by_cidr(subnet_cidr)
+    host_interface = identify_host_internet_facing_interface(vpc_name) if vpc_name else None
     if not host_interface or vpc_name is None:
-        print(f"{RED}Cannot block internet for {subnet_cidr}: {'no internet-facing interface' if not host_interface else 'no subnet with this CIDR in state'}.{RESET}")
+        print(f"{RED}Cannot block internet for {subnet_cidr}: {'no subnet with this CIDR in state' if vpc_name is None else 'no internet-facing interface'}.{RESET}")
         return
     spec = ["-i", f"br_{vpc_name}", "-o", host_interface, "-s", subnet_cidr, "-j", "ACCEPT"]
     removed = delete_iptables_rule("filter", "FORWARD", spec)
@@ -815,16 +876,55 @@ def test_vpc_isolation(subnet_name, target_ip):
         print(f"⚠️  [{subnet_name} → {target_ip}] Partial leak ({100 - packet_loss}% packets got through)")
 
 
+WWW_DIR = "/tmp/vpcctl_www"   # one folder per subnet holding the page its web server serves
+
+
+def listening_tcp_ports(ns_name):
+    """TCP ports something is listening on inside a namespace."""
+    result = subprocess.run(["ip", "netns", "exec", ns_name, "ss", "-ltnH"], capture_output=True, text=True)
+    ports = set()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[3].rsplit(":", 1)[-1].isdigit():
+            ports.add(int(fields[3].rsplit(":", 1)[-1]))
+    return sorted(ports)
+
+
 def deploy_webserver(vpc_name, subnet_name, port=8080):
-    ns_name = f"{vpc_name}_ns_{subnet_name}"
-    # Create a simple index.html
-    html_content = f"<h1>VPC: {vpc_name}, Subnet: {subnet_name}</h1>"
+    """Start a Python HTTP server inside the subnet that serves a page naming the subnet.
+    Returns True if a server is listening on the port afterwards."""
+    vpc = get_vpc_from_state(vpc_name)
+    subnet = vpc["subnets"].get(subnet_name) if vpc else None
+    if subnet is None:
+        print(f"{RED}Subnet {subnet_name} does not exist in VPC {vpc_name}.{RESET}")
+        return False
+    if not 1 <= int(port) <= 65535:
+        print(f"{RED}Port {port} is not between 1 and 65535.{RESET}")
+        return False
+    ns_name, ip = subnet["namespace"], subnet["ip"].split("/")[0]
+    if int(port) in listening_tcp_ports(ns_name):
+        print(f"{YELLOW}Something is already listening on port {port} in {ns_name} — not starting another server.{RESET}")
+        return True
 
-    # Start Python HTTP server in background
-    cmd = f"ip netns exec {ns_name} python3 -m http.server {port} > /dev/null 2>&1 &"
-    subprocess.run(cmd, shell=True)
+    # serve a page of its own (not the current directory, which would expose the project files)
+    site = os.path.join(WWW_DIR, ns_name)
+    os.makedirs(site, exist_ok=True)
+    with open(os.path.join(site, "index.html"), "w") as f:
+        f.write(f"<h1>vpcctl web server</h1>\n<p>VPC: {vpc_name}<br>Subnet: {subnet_name} ({subnet['cidr']}, {subnet['type']})"
+                f"<br>Address: {ip}:{port}</p>\n")
 
-    print(f"✓ Web server deployed in {subnet_name} on port {port}")
+    process = subprocess.Popen(
+        ["ip", "netns", "exec", ns_name, "python3", "-m", "http.server", str(port), "--bind", "0.0.0.0", "--directory", site],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)   # keeps running after vpcctl exits
+    for _ in range(30):
+        if int(port) in listening_tcp_ports(ns_name):
+            print(f"{GREEN}✓ Web server deployed in {ns_name}: {BLUE}http://{ip}:{port}{RESET} {GREEN}(PID {process.pid}){RESET}")
+            return True
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    print(f"{RED}Web server in {ns_name} on port {port} failed to start.{RESET}")
+    return False
 
 
 ## SECURITY GROUPS
@@ -1021,6 +1121,77 @@ def test_port_access(subnet_name, target_ip, port, expect=None, timeout=2):
     return outcome
 
 
+## INSPECTION
+
+def _bridge_status(vpc_name):
+    path = f"/sys/class/net/br_{vpc_name}/operstate"
+    if not os.path.exists(path):
+        return f"{RED}missing{RESET}"
+    flags = subprocess.run(["ip", "-o", "link", "show", f"br_{vpc_name}"], capture_output=True, text=True).stdout
+    return f"{GREEN}up{RESET}" if ",UP" in flags or "<UP" in flags else f"{YELLOW}down{RESET}"
+
+
+def print_vpc_list():
+    state = load_state()
+    if not state["vpcs"]:
+        print("No VPCs. Create one with: create-vpc --name vpc1 --cidr 10.1.0.0/16")
+        return
+    print(f"{BOLD}{'VPC':<14}{'CIDR':<18}{'BRIDGE':<20}{'INTERNET':<11}{'SUBNETS':<27}PEERED WITH{RESET}")
+    for vpc_name, vpc in state["vpcs"].items():
+        types = [sub["type"] for sub in vpc["subnets"].values()]
+        subnets = f"{len(types)} ({types.count('public')} public, {types.count('private')} private)"
+        peers = [p for peering in state["peerings"] if vpc_name in peering["vpcs"] for p in peering["vpcs"] if p != vpc_name]
+        bridge = f"br_{vpc_name} [{_bridge_status(vpc_name)}]"
+        bridge += " " * max(1, 20 - len(ANSI_ESCAPE.sub("", bridge)))   # colour codes take no width on screen
+        print(f"{vpc_name:<14}{vpc['cidr']:<18}{bridge}{(vpc.get('interface') or '-'):<11}{subnets:<27}{', '.join(peers) or '-'}")
+
+
+def print_vpc_details(vpc_name):
+    """Everything about one VPC, checked live against the system."""
+    state = load_state()
+    vpc = state["vpcs"].get(vpc_name)
+    if vpc is None:
+        print(f"{RED}VPC {vpc_name} does not exist.{RESET}")
+        return
+    print(f"\n{BOLD}{WHITE}VPC {vpc_name}{RESET}  {vpc['cidr']}  bridge br_{vpc_name} [{_bridge_status(vpc_name)}]  "
+          f"internet via {vpc.get('interface') or identify_host_internet_facing_interface() or '-'}  created {vpc['created_at']}")
+
+    print(f"{BOLD}  Subnets ({len(vpc['subnets'])}){RESET}")
+    if not vpc["subnets"]:
+        print("    none")
+    for subnet_name, sub in vpc["subnets"].items():
+        exists = namespace_exists(sub["namespace"])
+        ns_state = f"{GREEN}ok{RESET}" if exists else f"{RED}missing{RESET}"
+        kind = f"{GREEN}public{RESET} " if sub["type"] == "public" else f"{YELLOW}private{RESET}"
+        ports = listening_tcp_ports(sub["namespace"]) if exists else []
+        print(f"    {BOLD}{subnet_name}{RESET}  {sub['cidr']}  {kind}  ip {sub['ip']}  gateway {sub['gateway'].split('/')[0]}")
+        print(f"      namespace {sub['namespace']} [{ns_state}]  veth {sub['veth_br']} <-> {sub['veth_ns']}  "
+              f"listening on: {', '.join(map(str, ports)) or 'nothing'}")
+        sg = sub.get("security_group")
+        if sg:
+            rules = "; ".join(f"{r['action']} {_describe_sg_rule(r)}" for r in sg["ingress"]) or "no rules"
+            print(f"      security group: {rules}; everything else {sg['default']}")
+        else:
+            print("      security group: none (all ingress allowed)")
+
+    peerings = [p for p in state["peerings"] if vpc_name in p["vpcs"]]
+    print(f"{BOLD}  Peerings ({len(peerings)}){RESET}")
+    if not peerings:
+        print("    none")
+    for peering in peerings:
+        other = [v for v in peering["vpcs"] if v != vpc_name][0]
+        veth_up = link_exists(peering["veths"][0])
+        print(f"    with {other}: {', '.join(peering['allowed'][vpc_name])} <-> {', '.join(peering['allowed'][other])}  "
+              f"veth {peering['veths'][0]} [{GREEN + 'ok' if veth_up else RED + 'missing'}{RESET}]")
+
+    print(f"{BOLD}  Host iptables rules ({len(vpc['iptables_rules'])}){RESET}")
+    for rule in vpc["iptables_rules"]:
+        present = _iptables(rule["table"], "-C", rule["chain"], rule["spec"]).returncode == 0
+        mark = f"{GREEN}✓{RESET}" if present else f"{RED}✗ missing{RESET}"
+        print(f"    {mark} -t {rule['table']} {rule['chain']} {' '.join(rule['spec'])}")
+    print()
+
+
 ## VPC PEERING
 # Both bridges live on the same host, so cross-VPC packets are routed by the host
 # (subnet -> its gateway on br_<vpc1> -> br_<vpc2> -> subnet). What actually allows or blocks them
@@ -1029,9 +1200,11 @@ def test_port_access(subnet_name, target_ip, port, expect=None, timeout=2):
 # brief asks; flooding is turned off on its ports so broadcasts/ARP do not leak between the VPCs.
 
 def peering_veth_names(vpc1_name, vpc2_name):
-    """Names of the two ends of the peering veth (max 15 characters each)."""
-    vpc1_shortname, vpc2_shortname = create_short_name(vpc1_name, vpc2_name)
-    return f"p_{vpc1_shortname}_{vpc2_shortname}"[:15], f"p_{vpc2_shortname}_{vpc1_shortname}"[:15]
+    """Names of the two ends of the peering veth: (vpc1 side, vpc2 side).
+    A short hash of the pair keeps them unique and within the 15-character limit."""
+    digest = hashlib.sha1("|".join(sorted([vpc1_name, vpc2_name])).encode()).hexdigest()[:10]
+    first, second = f"pv{digest}a", f"pv{digest}b"
+    return (first, second) if vpc1_name <= vpc2_name else (second, first)
 
 
 def create_vpcs_veth_peer(vpc1_name, vpc2_name):
