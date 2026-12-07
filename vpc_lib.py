@@ -552,6 +552,17 @@ def allow_intra_bridge_forwarding(vpc_name):
     else:
         print(f"{RED}Error allowing intra-bridge forwarding for br_{vpc_name}{RESET}")
 
+def isolate_vpc(vpc_name, vpc_cidr):
+    """Block traffic from this VPC to every other VPC bridge (br_+ matches any br_* interface).
+    '! -d <own cidr>' keeps traffic between this VPC's own subnets working, and internet traffic
+    is untouched because it leaves through the host interface, not a br_ bridge.
+    Inserted at the top so it wins over any generic ACCEPT rules; peering adds ACCEPT rules above it."""
+    spec = ["-i", f"br_{vpc_name}", "-o", "br_+", "!", "-d", vpc_cidr, "-j", "DROP"]
+    if add_iptables_rule(vpc_name, "filter", "FORWARD", spec, insert=True):
+        print(f"{GREEN}VPC {vpc_name} isolated: traffic from br_{vpc_name} to other VPCs is dropped{RESET}")
+    else:
+        print(f"{RED}Error isolating VPC {vpc_name}{RESET}")
+
 def identify_host_internet_facing_interface():
     result = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True)
     if result.returncode != 0:
@@ -694,6 +705,18 @@ def test_private_subnet_connectivity(subnet_name, test_ip):
         print(f"⚠️  [{subnet_name}] Could not parse ping output")
     else:
         print(f"⚠️  [{subnet_name}] Partial leak ({100 - packet_loss}% packets reaching internet)")
+
+def test_vpc_isolation(subnet_name, target_ip):
+    """Expects failed ping — a subnet should NOT reach a subnet in another VPC (unless peered)."""
+    _, _, packet_loss = _ping(subnet_name, target_ip)
+    if packet_loss == 100:
+        print(f"✅ [{subnet_name} → {target_ip}] Blocked — VPCs are isolated")
+    elif packet_loss == 0:
+        print(f"❌ [{subnet_name} → {target_ip}] Reachable — VPCs are NOT isolated (or they are peered)")
+    elif packet_loss is None:
+        print(f"⚠️  [{subnet_name} → {target_ip}] Could not parse ping output (does the namespace exist?)")
+    else:
+        print(f"⚠️  [{subnet_name} → {target_ip}] Partial leak ({100 - packet_loss}% packets got through)")
 
 
 def deploy_webserver(vpc_name, subnet_name, port=8080):

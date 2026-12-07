@@ -153,3 +153,27 @@ iptables -t nat -S POSTROUTING
 python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet1 --port 8080
 ip netns exec vpc1_ns_subnet2 curl -s http://10.1.1.10:8080 | head -5      # reach it from another subnet
 ip netns pids vpc1_ns_subnet1                                             # web server PID (killed on delete)
+
+
+#vpc isolation (step 3)
+# create-vpc now adds one DROP rule per VPC: traffic from br_<vpc> to any other br_* bridge is dropped
+# unless it is going to the VPC's own CIDR. Intra-VPC and internet traffic are unaffected.
+# VPCs created before this step: just re-run create-vpc to add the rule (nothing else is duplicated).
+
+# see the isolation rules
+iptables -S FORWARD | grep DROP
+#   -A FORWARD -i br_vpc2 -o br_+ ! -d 10.2.0.0/16 -j DROP
+#   -A FORWARD -i br_vpc1 -o br_+ ! -d 10.1.0.0/16 -j DROP
+
+# test: expected ✅ Blocked (different VPCs)
+python3 vpc.py test-isolation --from_subnet vpc1_ns_subnet1 --target_ip 10.2.1.10
+python3 vpc.py test-isolation --from_subnet vpc2_ns_subnet1 --target_ip 10.1.1.10
+
+# test: same VPC still works (expected Reachable)
+python3 vpc.py test-connectivity --subnet1 vpc1_ns_subnet1 --subnet2 vpc1_ns_subnet2 --test_ip 10.1.2.10
+
+# web server in vpc2 is blocked from vpc1, but reachable inside vpc2 and from the host
+python3 vpc.py deploy-webserver --vpc_name vpc2 --subnet_name subnet1 --port 8080
+ip netns exec vpc1_ns_subnet1 curl -s -m 3 http://10.2.1.10:8080 || echo "blocked (expected)"
+ip netns exec vpc2_ns_subnet2 curl -s -m 3 http://10.2.1.10:8080 | head -3
+curl -s -m 3 http://10.2.1.10:8080 | head -3

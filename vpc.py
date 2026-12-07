@@ -21,6 +21,8 @@ from vpc_lib import (
     configure_default_route,
     add_default_route_to_bridge,
     allow_intra_bridge_forwarding,
+    isolate_vpc,
+    test_vpc_isolation,
     configure_ip_masquerading,
     enable_forwarding_between_bridge_and_external_interface,
     disable_ip_masquerading,
@@ -62,6 +64,7 @@ def create_vpc(name, cidr):
     add_cidr_to_bridge(name, cidr)
     bring_bridge_up(name)
     allow_intra_bridge_forwarding(name)
+    isolate_vpc(name, cidr)
     enable_forwarding_between_bridge_and_external_interface(name)
     print(f"{BOLD}{MAGENTA}── VPC {name} ready ──{RESET}\n")
 
@@ -148,6 +151,11 @@ def delete_all_vpcs():
             delete_namespace(line.split()[0])
     print(f"{BOLD}{MAGENTA}── All VPCs deleted ──{RESET}\n")
 
+def test_isolation(from_subnet, target_ip):
+    print(f"\n── Testing VPC isolation: {from_subnet} → {target_ip} (expected: blocked) ──")
+    test_vpc_isolation(from_subnet, target_ip)
+    print(f"── Isolation test completed ──\n")
+
 def test_subnet_connectivity(subnet1, subnet2, test_ip):
     print(f"\n── Testing connectivity between subnets {subnet1} and {subnet2} ──")
     test_connectivity_between_subnets(subnet1, subnet2, test_ip)
@@ -208,6 +216,11 @@ def main():
     p_test_connectivity.add_argument("--subnet2", required=True, help="Name of the second subnet (e.g. subnet2)")
     p_test_connectivity.add_argument("--test_ip", required=True, help="IP address to test connectivity from the first subnet (e.g. 10.0.1.10)")
 
+    # test-isolation
+    p_test_isolation = subparsers.add_parser("test-isolation", help="Check that a subnet can NOT reach a subnet in another VPC")
+    p_test_isolation.add_argument("--from_subnet", required=True, help="Namespace to ping from (e.g. vpc1_ns_subnet1)")
+    p_test_isolation.add_argument("--target_ip",   required=True, help="IP in another VPC (e.g. 10.2.1.10)")
+
     # enable public subnet
     p_enable_public = subparsers.add_parser("enable-public-subnet", help="Enable a public subnet by configuring IP masquerading")
     p_enable_public.add_argument("--cidr", required=True, help="CIDR of the public subnet to enable (e.g. 10.0.1.0/24)")
@@ -263,6 +276,9 @@ def main():
 
     elif args.command == "test-connectivity":
         test_subnet_connectivity(args.subnet1, args.subnet2, args.test_ip)
+
+    elif args.command == "test-isolation":
+        test_isolation(args.from_subnet, args.target_ip)
 
     elif args.command == "enable-public-subnet":
         enable_public_subnet(args.cidr, subnet_name=args.subnet, test_ip=args.test_ip)
