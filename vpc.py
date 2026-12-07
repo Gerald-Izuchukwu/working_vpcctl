@@ -8,6 +8,7 @@ from colors import GREEN, RED, YELLOW, CYAN, BOLD, RESET, WHITE, MAGENTA, BLUE
 
 from vpc_lib import (
     create_bridge,
+    pin_bridge_mac,
     add_cidr_to_bridge,
     bring_bridge_up,
     create_namespace,
@@ -19,8 +20,6 @@ from vpc_lib import (
     assign_ip_to_veth_peer_ns,
     configure_default_route,
     add_default_route_to_bridge,
-    delete_subnet,
-    delete_vpc,
     allow_intra_bridge_forwarding,
     configure_ip_masquerading,
     enable_forwarding_between_bridge_and_external_interface,
@@ -38,16 +37,32 @@ from vpc_lib import (
     add_subnet_to_state,
     get_vpc_from_state,
     set_subnet_type,
+    remove_vpc_from_state,
+    remove_subnet_from_state,
+    load_state,
+    create_short_name,
+    remove_vpc_iptables_rules,
+    purge_leftover_iptables_rules,
+    namespace_exists,
+    list_vpc_namespaces,
+    list_vpcctl_bridges,
+    link_exists,
+    delete_namespace,
+    delete_link,
+    remove_gateway_from_bridge,
+    delete_bridge,
+    get_bridge_cidr,
 )
 
 def create_vpc(name, cidr):
     print(f"\n{BOLD}{WHITE}── Creating VPC: {name} ({cidr}) ──{RESET}")
     create_bridge(name)
+    pin_bridge_mac(name)
+    add_vpc_to_state(name, cidr)
     add_cidr_to_bridge(name, cidr)
     bring_bridge_up(name)
     allow_intra_bridge_forwarding(name)
     enable_forwarding_between_bridge_and_external_interface(name)
-    add_vpc_to_state(name, cidr)
     print(f"{BOLD}{MAGENTA}── VPC {name} ready ──{RESET}\n")
 
 def create_subnet(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr=None):
@@ -68,39 +83,70 @@ def create_subnet(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr=Non
     add_subnet_to_state(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr)
     print(f"── Subnet {vpc_name}_ns_{subnet_name} ready ──\n")
 
+def delete_subnet(vpc_name, subnet_name):
+    print(f"\n{BOLD}{WHITE}── Deleting subnet: {subnet_name} in VPC {vpc_name} ──{RESET}")
+    vpc = get_vpc_from_state(vpc_name)
+    subnet = vpc["subnets"].get(subnet_name) if vpc else None
+
+    # fall back to the naming convention if the subnet was created before state tracking
+    vpc_shortname, subnet_shortname = create_short_name(vpc_name, subnet_name)
+    ns_name = subnet["namespace"] if subnet else f"{vpc_name}_ns_{subnet_name}"
+    veth_br = subnet["veth_br"] if subnet else f"{vpc_shortname}veth_{subnet_shortname}br"
+
+    if subnet is None and not namespace_exists(ns_name):
+        print(f"{YELLOW}Subnet {subnet_name} does not exist in VPC {vpc_name} — nothing to delete.{RESET}")
+        return
+
+    if subnet:
+        remove_vpc_iptables_rules(vpc_name, only_cidr=subnet["cidr"])
+        purge_leftover_iptables_rules(cidr=subnet["cidr"])
+    delete_namespace(ns_name)
+    delete_link(veth_br)
+    if subnet:
+        remove_gateway_from_bridge(vpc_name, subnet["gateway"])
+        remove_subnet_from_state(vpc_name, subnet_name)
+    print(f"{BOLD}{MAGENTA}── Subnet {subnet_name} deleted ──{RESET}\n")
+
 def delete_vpc(vpc_name):
-    print(f"\n── Deleting VPC: {vpc_name} ──")
-    #check if bridge exists
-    check = subprocess.run(["ip", "link", "show", f"br_{vpc_name}"], capture_output=True, text=True)
-    if check.returncode != 0:
-        print(f"Bridge br_{vpc_name} does not exist.")
-        return
-    
-    #delete subnets (namespaces) associated with the VPC
-    check = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-    if check.returncode == 0:
-        namespaces = check.stdout.strip().split("\n")
-        for ns in namespaces:
-            if ns.startswith(f"ns_"):
-                ns_name = ns.split()[0]
-                print(f"Deleting subnet {ns_name} associated with VPC {vpc_name}")
-                result = subprocess.run(["ip", "netns", "delete", ns_name], capture_output=True, text=True)
-
-                if result.returncode != 0:
-                    print(f"Error deleting subnet {ns_name} associated with VPC {vpc_name}")
-                    print(result.stderr.strip())
-                    continue
-
-                print(f"Subnet {ns_name} deleted.")
-
-    result = subprocess.run(["ip", "link", "delete", f"br_{vpc_name}"], capture_output=True, text=True)
-
-    if result.returncode != 0:
-        print(f"Error deleting bridge br_{vpc_name}")
-        print(result.stderr.strip())
+    print(f"\n{BOLD}{WHITE}── Deleting VPC: {vpc_name} ──{RESET}")
+    vpc = get_vpc_from_state(vpc_name)
+    if vpc is None and not link_exists(f"br_{vpc_name}") and not list_vpc_namespaces(vpc_name):
+        print(f"{YELLOW}VPC {vpc_name} does not exist — nothing to delete.{RESET}")
         return
 
-    print(f"Bridge br_{vpc_name} deleted.")
+    # 1. subnets recorded in state (namespaces, web servers, veths, NAT rules, gateway IPs)
+    for subnet_name in list(vpc["subnets"]) if vpc else []:
+        delete_subnet(vpc_name, subnet_name)
+
+    # 2. leftover namespaces that follow the naming convention but are not in state
+    for ns_name in list_vpc_namespaces(vpc_name):
+        delete_namespace(ns_name)
+
+    # 3. VPC-level iptables rules (recorded ones, then any unrecorded leftovers)
+    vpc_cidr = vpc["cidr"] if vpc else get_bridge_cidr(vpc_name)
+    remove_vpc_iptables_rules(vpc_name)
+    purge_leftover_iptables_rules(bridge_name=f"br_{vpc_name}", cidr=vpc_cidr)
+
+    # 4. the bridge itself (takes its IPs and routes with it)
+    delete_bridge(vpc_name)
+
+    if vpc:
+        remove_vpc_from_state(vpc_name)
+    print(f"{BOLD}{MAGENTA}── VPC {vpc_name} deleted ──{RESET}\n")
+
+def delete_all_vpcs():
+    print(f"\n{BOLD}{WHITE}── Deleting ALL VPCs ──{RESET}")
+    for vpc_name in list(load_state()["vpcs"]):
+        delete_vpc(vpc_name)
+
+    # anything vpcctl-named that is not in state (br_<vpc> bridges and <vpc>_ns_<subnet> namespaces)
+    for br_name in list_vpcctl_bridges():
+        delete_vpc(br_name[len("br_"):])
+    result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+    for line in result.stdout.splitlines():
+        if line.strip() and "_ns_" in line.split()[0]:
+            delete_namespace(line.split()[0])
+    print(f"{BOLD}{MAGENTA}── All VPCs deleted ──{RESET}\n")
 
 def test_subnet_connectivity(subnet1, subnet2, test_ip):
     print(f"\n── Testing connectivity between subnets {subnet1} and {subnet2} ──")
@@ -192,13 +238,15 @@ def main():
     p_vpc_peering.add_argument("--vpc2_cidr", help="")
 
  
-    # delete — handles both VPC and subnet via mutually exclusive flags
-    p_delete = subparsers.add_parser("delete", help="Delete a VPC or a subnet")
-    group = p_delete.add_mutually_exclusive_group(required=True)
-    group.add_argument("--vpc",    help="Name of the VPC to delete (also deletes all its subnets)")
-    group.add_argument("--subnet", help="Name of the subnet to delete")
+    # delete — a whole VPC, one subnet of a VPC, or everything
+    p_delete = subparsers.add_parser("delete", help="Delete a VPC, a subnet, or all VPCs")
+    p_delete.add_argument("--vpc",    help="Name of the VPC to delete (also deletes all its subnets)")
+    p_delete.add_argument("--subnet", help="Name of the subnet to delete (needs --vpc)")
+    p_delete.add_argument("--all",    action="store_true", help="Delete every VPC and any leftover br_* bridges / *_ns_* namespaces")
  
     args = parser.parse_args()
+    if args.command == "delete" and not args.all and not args.vpc:
+        parser.error("delete needs --vpc NAME, --vpc NAME --subnet NAME, or --all")
     setup_logging(sys.argv[1:])
  
     if args.command == "create-vpc":
@@ -236,12 +284,12 @@ def main():
         )
 
     elif args.command == "delete":
-        if args.vpc:
-            print(f"\n── Deleting VPC: {args.vpc} ──")
-            delete_vpc(args.vpc)
+        if args.all:
+            delete_all_vpcs()
         elif args.subnet:
-            print(f"\n── Deleting subnet: {args.subnet} ──")
-            delete_subnet(args.subnet)
+            delete_subnet(args.vpc, args.subnet)
+        else:
+            delete_vpc(args.vpc)
  
 if __name__ == "__main__":
     main()

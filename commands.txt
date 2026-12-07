@@ -123,3 +123,33 @@ python3 -c "import json; print(list(json.load(open('vpcctl_state.json'))['vpcs']
 
 # start from a clean slate (only after tearing down the namespaces/bridges above)
 rm -f vpcctl_state.json vpcctl.log
+
+
+#delete & teardown (step 2)
+# delete now removes everything vpcctl created: web servers (processes in the namespace),
+# namespaces, veth pairs, gateway IPs on the bridge, the bridge, and the iptables rules (FORWARD + NAT).
+# iptables rules are only added if missing, so re-running create-vpc / enable-public-subnet no longer duplicates them.
+# deleting something that does not exist just prints "nothing to delete".
+
+# delete one subnet (needs --vpc as well)
+python3 vpc.py delete --vpc vpc1 --subnet subnet1
+
+# delete a whole VPC and all its subnets
+python3 vpc.py delete --vpc vpc1
+
+# delete every VPC (also sweeps leftover br_* bridges and *_ns_* namespaces not in state)
+python3 vpc.py delete --all
+
+# cleanup script: delete --all, then verifies no namespaces / bridges / rules are left
+./cleanup.sh                     # on a normal Linux host: sudo ./cleanup.sh
+
+# check by hand that nothing is left
+ip netns list
+ip -o link show type bridge
+iptables -S FORWARD
+iptables -t nat -S POSTROUTING
+
+# deploy-webserver (correct form — note the -- before subnet_name)
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet1 --port 8080
+ip netns exec vpc1_ns_subnet2 curl -s http://10.1.1.10:8080 | head -5      # reach it from another subnet
+ip netns pids vpc1_ns_subnet1                                             # web server PID (killed on delete)

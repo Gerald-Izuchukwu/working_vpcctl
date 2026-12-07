@@ -3,6 +3,8 @@ import os
 import re
 import sys
 import json
+import shlex
+import ipaddress
 import subprocess
 from datetime import datetime
 
@@ -171,6 +173,24 @@ def create_bridge(name):
             return
         print(f"{GREEN}Bridge {BLUE}br_{name}{RESET} {GREEN}created.{RESET}")
 
+def pin_bridge_mac(name):
+    """Give the bridge a fixed MAC address.
+    By default a Linux bridge copies the lowest MAC of its ports, so deleting a subnet's veth
+    can change the bridge (gateway) MAC and break traffic between the remaining subnets until
+    their ARP caches expire. Setting the address explicitly stops the bridge from changing it."""
+    mac_file = f"/sys/class/net/br_{name}/address"
+    if not os.path.exists(mac_file):
+        print(f"{RED}Bridge br_{name} does not exist — cannot pin its MAC.{RESET}")
+        return
+    with open(mac_file) as f:
+        mac = f.read().strip()
+    result = subprocess.run(["ip", "link", "set", "dev", f"br_{name}", "address", mac], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Error pinning MAC address of bridge br_{name}{RESET}")
+        print(result.stderr.strip())
+        return
+    print(f"{GREEN}Bridge br_{name} MAC pinned to {BLUE}{mac}{RESET}")
+
 def add_cidr_to_bridge(name, cidr):
     check = subprocess.run(["ip", "addr", "show", f"br_{name}"], capture_output=True, text=True)
     if check.returncode == 0 and "inet " in check.stdout:
@@ -322,65 +342,215 @@ def add_default_route_to_bridge(vpc_name, gateway_cidr):
     
     print(f"The gateway cidr {gateway_cidr} has successsfully been added to the bridge br_{vpc_name}")
  
-def delete_subnet(subnet_name):
-    ns_name = f"ns_{subnet_name}"
- 
-    # check namespace exists
-    check = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-    if ns_name not in check.stdout:
-        print(f"Subnet {ns_name} does not exist.")
+## IPTABLES RULE TRACKING
+
+def _iptables(table, action, chain, spec):
+    return subprocess.run(["iptables", "-t", table, action, chain] + spec, capture_output=True, text=True)
+
+
+def record_iptables_rule(vpc_name, table, chain, spec):
+    """Remember a rule under its VPC in the state file so delete can remove it later."""
+    state = load_state()
+    vpc = state["vpcs"].get(vpc_name)
+    if vpc is None:
         return
- 
-    # deleting the namespace also destroys the veth_ns end inside it.
-    # the veth_br end on the host is automatically removed by the kernel
-    # when its peer (veth_ns) disappears — no manual cleanup needed.
+    rule = {"table": table, "chain": chain, "spec": spec}
+    if rule not in vpc["iptables_rules"]:
+        vpc["iptables_rules"].append(rule)
+        save_state(state)
+
+
+def unrecord_iptables_rule(vpc_name, table, chain, spec):
+    state = load_state()
+    vpc = state["vpcs"].get(vpc_name)
+    if vpc is None:
+        return
+    rule = {"table": table, "chain": chain, "spec": spec}
+    if rule in vpc["iptables_rules"]:
+        vpc["iptables_rules"].remove(rule)
+        save_state(state)
+
+
+def add_iptables_rule(vpc_name, table, chain, spec, insert=False):
+    """Add an iptables rule only if it is not already there (idempotent) and record it.
+    insert=True puts it at the top of the chain (-I), otherwise it is appended (-A).
+    Returns True if the rule is in place."""
+    rule_text = f"-t {table} {chain} {' '.join(spec)}"
+    if _iptables(table, "-C", chain, spec).returncode == 0:
+        print(f"{YELLOW}iptables rule already present: {rule_text}{RESET}")
+        record_iptables_rule(vpc_name, table, chain, spec)
+        return True
+
+    result = _iptables(table, "-I" if insert else "-A", chain, spec)
+    if result.returncode != 0:
+        print(f"{RED}Error adding iptables rule: {rule_text}{RESET}")
+        print(result.stderr.strip())
+        return False
+
+    record_iptables_rule(vpc_name, table, chain, spec)
+    return True
+
+
+def delete_iptables_rule(table, chain, spec):
+    """Delete every copy of a rule (older runs may have added duplicates). Returns how many were removed."""
+    removed = 0
+    while _iptables(table, "-C", chain, spec).returncode == 0:
+        if _iptables(table, "-D", chain, spec).returncode != 0:
+            break
+        removed += 1
+    return removed
+
+
+def remove_vpc_iptables_rules(vpc_name, only_cidr=None):
+    """Delete the rules recorded for a VPC. With only_cidr, only rules that mention that CIDR (one subnet)."""
+    vpc = get_vpc_from_state(vpc_name)
+    if vpc is None:
+        return
+    for rule in list(vpc["iptables_rules"]):
+        if only_cidr and only_cidr not in rule["spec"]:
+            continue
+        removed = delete_iptables_rule(rule["table"], rule["chain"], rule["spec"])
+        unrecord_iptables_rule(vpc_name, rule["table"], rule["chain"], rule["spec"])
+        rule_text = f"-t {rule['table']} {rule['chain']} {' '.join(rule['spec'])}"
+        if removed:
+            print(f"{GREEN}iptables rule removed: {rule_text}{RESET}")
+        else:
+            print(f"{YELLOW}iptables rule already gone: {rule_text}{RESET}")
+
+
+def purge_leftover_iptables_rules(bridge_name=None, cidr=None):
+    """Safety net for rules that were never recorded (e.g. created before state tracking existed):
+    scan FORWARD and POSTROUTING and delete any rule that uses this bridge
+    or whose source/destination is inside this CIDR."""
+    network = ipaddress.ip_network(cidr, strict=False) if cidr else None
+    for table, chain in (("filter", "FORWARD"), ("nat", "POSTROUTING")):
+        listing = subprocess.run(["iptables", "-t", table, "-S", chain], capture_output=True, text=True)
+        for line in listing.stdout.splitlines():
+            tokens = shlex.split(line)
+            if len(tokens) < 2 or tokens[0] != "-A":
+                continue
+            spec = tokens[2:]
+            matches = bridge_name is not None and bridge_name in spec
+            if network is not None and not matches:
+                for flag in ("-s", "-d"):
+                    if flag in spec:
+                        value = spec[spec.index(flag) + 1]
+                        try:
+                            if ipaddress.ip_network(value, strict=False).subnet_of(network):
+                                matches = True
+                        except ValueError:
+                            pass
+            if matches and _iptables(table, "-D", chain, spec).returncode == 0:
+                print(f"{GREEN}Leftover iptables rule removed: -t {table} {' '.join(tokens[1:])}{RESET}")
+
+
+## TEARDOWN
+
+def namespace_exists(ns_name):
+    result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+    return any(line.split()[0] == ns_name for line in result.stdout.splitlines() if line.strip())
+
+
+def list_vpc_namespaces(vpc_name):
+    """All namespaces that follow this VPC's naming convention ({vpc}_ns_{subnet})."""
+    result = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
+    names = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+    return [ns for ns in names if ns.startswith(f"{vpc_name}_ns_")]
+
+
+def link_exists(link_name):
+    return subprocess.run(["ip", "link", "show", link_name], capture_output=True, text=True).returncode == 0
+
+
+def list_vpcctl_bridges():
+    """Bridges that follow vpcctl's naming convention (br_<vpc>)."""
+    result = subprocess.run(["ip", "-o", "link", "show", "type", "bridge"], capture_output=True, text=True)
+    bridges = [line.split(":")[1].strip().split("@")[0] for line in result.stdout.splitlines() if line.strip()]
+    return [br for br in bridges if br.startswith("br_")]
+
+
+def get_bridge_cidr(vpc_name):
+    """Work out a VPC's CIDR from its bridge addresses (the widest one is the VPC block).
+    Used when the VPC is not in state. Returns None if the bridge has no IPv4 address."""
+    result = subprocess.run(["ip", "-o", "-4", "addr", "show", f"br_{vpc_name}"], capture_output=True, text=True)
+    networks = []
+    for line in result.stdout.splitlines():
+        tokens = line.split()
+        if "inet" in tokens:
+            networks.append(ipaddress.ip_network(tokens[tokens.index("inet") + 1], strict=False))
+    if not networks:
+        return None
+    return str(min(networks, key=lambda n: n.prefixlen))
+
+
+def stop_namespace_processes(ns_name):
+    """Kill everything running inside a namespace (e.g. web servers).
+    Without this, 'ip netns delete' leaves the processes and the network stack alive."""
+    result = subprocess.run(["ip", "netns", "pids", ns_name], capture_output=True, text=True)
+    pids = result.stdout.split()
+    for pid in pids:
+        subprocess.run(["kill", "-9", pid], capture_output=True, text=True)
+    if pids:
+        print(f"{GREEN}Stopped {len(pids)} process(es) in namespace {ns_name} (PIDs {', '.join(pids)}){RESET}")
+
+
+def delete_namespace(ns_name):
+    if not namespace_exists(ns_name):
+        print(f"{YELLOW}Namespace {ns_name} does not exist.{RESET}")
+        return
+    stop_namespace_processes(ns_name)
+    # deleting the namespace also destroys the veth end inside it, and the kernel
+    # removes its peer on the bridge automatically
     result = subprocess.run(["ip", "netns", "delete", ns_name], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error deleting subnet {ns_name}: {result.stderr.strip()}")
+        print(f"{RED}Error deleting namespace {ns_name}{RESET}")
+        print(result.stderr.strip())
         return
- 
-    print(f"Subnet {ns_name} deleted.")
- 
-def delete_vpc(vpc_name):
+    print(f"{GREEN}Namespace {BLUE}{ns_name}{RESET} {GREEN}deleted.{RESET}")
+
+
+def delete_link(link_name):
+    """Delete a veth/bridge if it still exists (normally already gone with its namespace)."""
+    if not link_exists(link_name):
+        return
+    result = subprocess.run(["ip", "link", "delete", link_name], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{RED}Error deleting interface {link_name}{RESET}")
+        print(result.stderr.strip())
+        return
+    print(f"{GREEN}Interface {link_name} deleted.{RESET}")
+
+
+def remove_gateway_from_bridge(vpc_name, gateway_cidr):
+    result = subprocess.run(["ip", "addr", "del", gateway_cidr, "dev", f"br_{vpc_name}"], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{YELLOW}Gateway {gateway_cidr} was not on bridge br_{vpc_name}.{RESET}")
+        return
+    print(f"{GREEN}Gateway {gateway_cidr} removed from bridge br_{vpc_name}.{RESET}")
+
+
+def delete_bridge(vpc_name):
     br_name = f"br_{vpc_name}"
- 
-    # check bridge exists
-    check = subprocess.run(["ip", "link", "show", br_name], capture_output=True, text=True)
-    if check.returncode != 0:
-        print(f"VPC {br_name} does not exist.")
+    if not link_exists(br_name):
+        print(f"{YELLOW}Bridge {br_name} does not exist.{RESET}")
         return
- 
-    # delete all associated namespaces first
-    check = subprocess.run(["ip", "netns", "list"], capture_output=True, text=True)
-    if check.returncode == 0:
-        for ns in check.stdout.strip().split("\n"):
-            if not ns:
-                continue
-            ns_name = ns.split()[0]
-            if ns_name.startswith("ns_"):
-                print(f"Deleting subnet {ns_name}...")
-                result = subprocess.run(["ip", "netns", "delete", ns_name], capture_output=True, text=True)
-                if result.returncode != 0:
-                    print(f"Error deleting {ns_name}: {result.stderr.strip()}")
-                    continue
-                print(f"{ns_name} deleted.")
- 
-    # delete the bridge — kernel cleans up any remaining veth_br ends automatically
+    # deleting the bridge also removes its IP addresses and the routes that point at it
     result = subprocess.run(["ip", "link", "delete", br_name], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error deleting VPC {br_name}: {result.stderr.strip()}")
+        print(f"{RED}Error deleting bridge {br_name}{RESET}")
+        print(result.stderr.strip())
         return
- 
-    print(f"VPC {br_name} deleted.")
+    print(f"{GREEN}Bridge {BLUE}{br_name}{RESET} {GREEN}deleted.{RESET}")
+
+
+## FORWARDING & NAT
 
 def allow_intra_bridge_forwarding(vpc_name):
     # Allow forwarding between interfaces on the same bridge
-    result = subprocess.run(["iptables", "-I", "FORWARD", "-i", f"br_{vpc_name}", "-o", f"br_{vpc_name}", "-j", "ACCEPT"], capture_output=True, text=True)
-    if result.returncode != 0:
-        print(f"{RED}Error allowing intra-bridge forwarding for br_{vpc_name}{RESET}")
-        print(result.stderr.strip())
-    else:
+    if add_iptables_rule(vpc_name, "filter", "FORWARD", ["-i", f"br_{vpc_name}", "-o", f"br_{vpc_name}", "-j", "ACCEPT"], insert=True):
         print(f"{GREEN}Intra-bridge forwarding allowed for br_{vpc_name}{RESET}")
+    else:
+        print(f"{RED}Error allowing intra-bridge forwarding for br_{vpc_name}{RESET}")
 
 def identify_host_internet_facing_interface():
     result = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True)
@@ -404,37 +574,40 @@ def configure_ip_masquerading(public_subnet_cidr):
     if not host_interface:
         print(f"{RED}Cannot configure IP masquerading without identifying the host's internet-facing interface.{RESET}")
         return
-    result = subprocess.run(["iptables", "-t", "nat", "-A", "POSTROUTING", "-s", public_subnet_cidr, "-o", host_interface, "-j", "MASQUERADE"], capture_output=True, text=True)
-    if result.returncode != 0:
-        print(f"{RED}Error configuring IP masquerading for {public_subnet_cidr} via {host_interface}{RESET}")
-        print(result.stderr.strip())
-    else:
+    vpc_name, _ = find_subnet_by_cidr(public_subnet_cidr)
+    if vpc_name is None:
+        print(f"{YELLOW}No subnet with CIDR {public_subnet_cidr} in state — the NAT rule will not be removed automatically on delete.{RESET}")
+    if add_iptables_rule(vpc_name, "nat", "POSTROUTING", ["-s", public_subnet_cidr, "-o", host_interface, "-j", "MASQUERADE"]):
         print(f"{GREEN}IP masquerading configured for {public_subnet_cidr} via {host_interface}{RESET}")
+    else:
+        print(f"{RED}Error configuring IP masquerading for {public_subnet_cidr} via {host_interface}{RESET}")
 
 def enable_forwarding_between_bridge_and_external_interface(bridge_name):
     host_interface = identify_host_internet_facing_interface()
-    # Allow forwarding between the bridge and the host's internet-facing interface
-    # result1 = subprocess.run(["iptables", "-A", "FORWARD", "-i", f"br_{bridge_name}", "-o", host_interface, "-j", "ACCEPT"], capture_output=True, text=True)
-    # result2 = subprocess.run(["iptables", "-A", "FORWARD", "-i", host_interface, "-o", f"br_{bridge_name}", "-j", "ACCEPT"], capture_output=True, text=True)
-    # OR
-    result1 = subprocess.run(["iptables", "-A", "FORWARD", "-i", f"br_{bridge_name}", "-o", host_interface, "-j", "ACCEPT"], capture_output=True, text=True)
-    result2 = subprocess.run(["iptables", "-A", "FORWARD", "-i", host_interface, "-o", f"br_{bridge_name}", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"], capture_output=True, text=True)
+    if not host_interface:
+        print(f"{RED}Cannot enable forwarding without identifying the host's internet-facing interface.{RESET}")
+        return
+    # Allow forwarding between the bridge and the host's internet-facing interface:
+    # everything out, and only replies back in
+    ok1 = add_iptables_rule(bridge_name, "filter", "FORWARD", ["-i", f"br_{bridge_name}", "-o", host_interface, "-j", "ACCEPT"])
+    ok2 = add_iptables_rule(bridge_name, "filter", "FORWARD", ["-i", host_interface, "-o", f"br_{bridge_name}", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
 
-
-    if result1.returncode != 0 or result2.returncode != 0:
-        print(f"{RED}Error enabling forwarding between bridge {bridge_name} and interface {host_interface}{RESET}")
-        if result1.returncode != 0:
-            print(result1.stderr.strip())
-        if result2.returncode != 0:
-            print(result2.stderr.strip())
-    else:
+    if ok1 and ok2:
         print(f"{GREEN}Forwarding enabled between bridge {bridge_name} and interface {host_interface}{RESET}")
+    else:
+        print(f"{RED}Error enabling forwarding between bridge {bridge_name} and interface {host_interface}{RESET}")
 
 def disable_ip_masquerading(subnet_cidr):
     host_interface = identify_host_internet_facing_interface()
+    if not host_interface:
+        print(f"{RED}Cannot disable IP masquerading without identifying the host's internet-facing interface.{RESET}")
+        return
     # Disable IP masquerading for the specified subnet
-    result = subprocess.run(["iptables", "-t", "nat", "-D", "POSTROUTING", "-s", subnet_cidr, "-o", host_interface, "-j", "MASQUERADE"], capture_output=True, text=True)
-    if result.returncode != 0:
+    spec = ["-s", subnet_cidr, "-o", host_interface, "-j", "MASQUERADE"]
+    removed = delete_iptables_rule("nat", "POSTROUTING", spec)
+    vpc_name, _ = find_subnet_by_cidr(subnet_cidr)
+    unrecord_iptables_rule(vpc_name, "nat", "POSTROUTING", spec)
+    if removed == 0:
         print(f"{subnet_cidr} already private (no masquerade rule found)")
     else:
         print(f"IP masquerading disabled for {subnet_cidr} via {host_interface}")
