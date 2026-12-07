@@ -827,6 +827,200 @@ def deploy_webserver(vpc_name, subnet_name, port=8080):
     print(f"✓ Web server deployed in {subnet_name} on port {port}")
 
 
+## SECURITY GROUPS
+# A policy file holds one policy or a list of them, e.g.
+#   {"subnet": "10.1.1.0/24",
+#    "default": "allow",                                  # optional: what happens to traffic no rule matches
+#    "ingress": [{"port": 80, "protocol": "tcp", "action": "allow"},
+#                {"port": 22, "protocol": "tcp", "action": "deny", "source": "10.1.2.0/24"}]}
+# Rules are applied with iptables INSIDE the subnet's namespace, in a chain of their own (SG_CHAIN)
+# that INPUT jumps to. Re-applying flushes and rebuilds the chain, so it never duplicates rules.
+
+SG_CHAIN = "VPCCTL_SG"
+SG_PROTOCOLS = ("tcp", "udp", "icmp", "all")
+
+
+def _validate_port(port):
+    """Accepts 80, "80" or a range "8000-8100". Returns the iptables form ("80" / "8000:8100") or None."""
+    text = str(port)
+    parts = text.split("-")
+    if len(parts) > 2 or not all(p.isdigit() for p in parts):
+        return None
+    numbers = [int(p) for p in parts]
+    if not all(1 <= n <= 65535 for n in numbers) or (len(numbers) == 2 and numbers[0] > numbers[1]):
+        return None
+    return ":".join(str(n) for n in numbers)
+
+
+def load_policy_file(path):
+    """Read and validate a policy file. Returns a list of policies, or None (after printing every problem)."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        print(f"{RED}Policy file {path} not found.{RESET}")
+        return None
+    except json.JSONDecodeError as error:
+        print(f"{RED}Policy file {path} is not valid JSON: {error}{RESET}")
+        return None
+
+    policies = data if isinstance(data, list) else [data]
+    errors, seen_subnets = [], set()
+    for i, policy in enumerate(policies, start=1):
+        where = f"policy {i}"
+        if not isinstance(policy, dict):
+            errors.append(f"{where}: must be a JSON object")
+            continue
+        subnet = policy.get("subnet")
+        vpc_name, _ = find_subnet_by_cidr(subnet) if isinstance(subnet, str) else (None, None)
+        if vpc_name is None:
+            errors.append(f"{where}: 'subnet' {subnet!r} is not the CIDR of an existing subnet")
+        elif subnet in seen_subnets:
+            errors.append(f"{where}: subnet {subnet} appears more than once in the file")
+        seen_subnets.add(subnet)
+        if policy.get("default", "allow") not in ("allow", "deny"):
+            errors.append(f"{where}: 'default' must be \"allow\" or \"deny\"")
+        rules = policy.get("ingress")
+        if not isinstance(rules, list):
+            errors.append(f"{where}: 'ingress' must be a list of rules")
+            continue
+        for j, rule in enumerate(rules, start=1):
+            where_rule = f"{where}, ingress rule {j}"
+            if not isinstance(rule, dict):
+                errors.append(f"{where_rule}: must be a JSON object")
+                continue
+            protocol = rule.get("protocol")
+            if protocol not in SG_PROTOCOLS:
+                errors.append(f"{where_rule}: 'protocol' must be one of {', '.join(SG_PROTOCOLS)}")
+            if rule.get("action") not in ("allow", "deny"):
+                errors.append(f"{where_rule}: 'action' must be \"allow\" or \"deny\"")
+            if protocol in ("tcp", "udp") and _validate_port(rule.get("port")) is None:
+                errors.append(f"{where_rule}: 'port' must be 1-65535 or a range like \"8000-8100\" for {protocol}")
+            if protocol in ("icmp", "all") and "port" in rule:
+                errors.append(f"{where_rule}: 'port' does not apply to protocol {protocol}")
+            if "source" in rule:
+                try:
+                    ipaddress.ip_network(rule["source"], strict=False)
+                except (ValueError, TypeError):
+                    errors.append(f"{where_rule}: 'source' {rule['source']!r} is not a valid CIDR")
+
+    if errors:
+        print(f"{RED}Policy file {path} has {len(errors)} problem(s) — nothing was applied:{RESET}")
+        for error in errors:
+            print(f"{RED}  - {error}{RESET}")
+        return None
+    return policies
+
+
+def _ns_iptables(ns_name, args):
+    return subprocess.run(["ip", "netns", "exec", ns_name, "iptables"] + args, capture_output=True, text=True)
+
+
+def _sg_rule_spec(rule):
+    """iptables match + target for one policy rule."""
+    spec = []
+    if rule["protocol"] != "all":
+        spec += ["-p", rule["protocol"]]
+    if rule["protocol"] in ("tcp", "udp"):
+        spec += ["--dport", _validate_port(rule["port"])]
+    if "source" in rule:
+        spec += ["-s", rule["source"]]
+    return spec + ["-j", "ACCEPT" if rule["action"] == "allow" else "DROP"]
+
+
+def _describe_sg_rule(rule):
+    port = f"/{rule['port']}" if rule["protocol"] in ("tcp", "udp") else ""
+    return f"{rule['protocol']}{port} from {rule.get('source', 'anywhere')}"
+
+
+def apply_security_group(ns_name, policy):
+    """(Re)build the security group chain inside a namespace from one policy. Returns True on success."""
+    if not namespace_exists(ns_name):
+        print(f"{RED}Namespace {ns_name} does not exist.{RESET}")
+        return False
+    _ns_iptables(ns_name, ["-N", SG_CHAIN])                      # fails harmlessly if it already exists
+    _ns_iptables(ns_name, ["-F", SG_CHAIN])                      # start from an empty chain every time
+    if _ns_iptables(ns_name, ["-C", "INPUT", "-j", SG_CHAIN]).returncode != 0:
+        _ns_iptables(ns_name, ["-I", "INPUT", "1", "-j", SG_CHAIN])
+
+    base_rules = [
+        (["-i", "lo", "-j", "ACCEPT"], "loopback traffic allowed"),
+        (["-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"], "replies to connections this subnet opened allowed"),
+    ]
+    for spec, description in base_rules:
+        _ns_iptables(ns_name, ["-A", SG_CHAIN] + spec)
+        print(f"{GREEN}  [{ns_name}] {description}{RESET}")
+
+    for rule in policy["ingress"]:
+        result = _ns_iptables(ns_name, ["-A", SG_CHAIN] + _sg_rule_spec(rule))
+        if result.returncode != 0:
+            print(f"{RED}  [{ns_name}] Error applying rule {_describe_sg_rule(rule)}{RESET}")
+            print(result.stderr.strip())
+            return False
+        colour = GREEN if rule["action"] == "allow" else YELLOW
+        print(f"{colour}  [{ns_name}] ingress {_describe_sg_rule(rule)} -> {rule['action'].upper()}{RESET}")
+
+    default = policy.get("default", "allow")
+    # RETURN hands unmatched traffic back to INPUT (policy ACCEPT); DROP blocks it
+    _ns_iptables(ns_name, ["-A", SG_CHAIN, "-j", "RETURN" if default == "allow" else "DROP"])
+    print(f"{GREEN if default == 'allow' else YELLOW}  [{ns_name}] everything else -> {default.upper()}{RESET}")
+    return True
+
+
+def remove_security_group(ns_name):
+    if not namespace_exists(ns_name):
+        print(f"{YELLOW}Namespace {ns_name} does not exist.{RESET}")
+        return
+    if _ns_iptables(ns_name, ["-L", SG_CHAIN]).returncode != 0:
+        print(f"{YELLOW}No security group applied in {ns_name}.{RESET}")
+        return
+    while _ns_iptables(ns_name, ["-D", "INPUT", "-j", SG_CHAIN]).returncode == 0:
+        pass
+    _ns_iptables(ns_name, ["-F", SG_CHAIN])
+    _ns_iptables(ns_name, ["-X", SG_CHAIN])
+    print(f"{GREEN}Security group removed from {ns_name} — all ingress allowed again.{RESET}")
+
+
+def set_subnet_security_group(cidr, policy):
+    """Store the applied policy with its subnet (None removes it)."""
+    state = load_state()
+    vpc_name, subnet_name = find_subnet_by_cidr(cidr)
+    if vpc_name is None:
+        return
+    subnet = state["vpcs"][vpc_name]["subnets"][subnet_name]
+    if policy is None:
+        subnet.pop("security_group", None)
+    else:
+        subnet["security_group"] = {"default": policy.get("default", "allow"), "ingress": policy["ingress"]}
+    save_state(state)
+    print(f"{CYAN}State: security group for {subnet_name} in VPC {vpc_name} {'removed' if policy is None else 'recorded'}.{RESET}")
+
+
+def test_port_access(subnet_name, target_ip, port, expect=None, timeout=2):
+    """Try a TCP connection from inside a namespace. Tells apart:
+    open (connected), blocked (no answer — dropped by a firewall) and closed (refused — nothing listening)."""
+    probe = (
+        "import socket,sys\n"
+        "s=socket.socket(); s.settimeout(float(sys.argv[3]))\n"
+        "try:\n s.connect((sys.argv[1], int(sys.argv[2]))); print('open')\n"
+        "except socket.timeout: print('blocked')\n"
+        "except ConnectionRefusedError: print('closed')\n"
+        "except OSError as e: print('error', e)\n"
+    )
+    result = subprocess.run(["ip", "netns", "exec", subnet_name, "python3", "-c", probe, target_ip, str(port), str(timeout)],
+                            capture_output=True, text=True)
+    outcome = result.stdout.strip() or f"error {result.stderr.strip()}"
+    label = {"open": "OPEN (connection accepted)", "blocked": "BLOCKED (no answer — dropped by firewall)",
+             "closed": "CLOSED (refused — reachable, but nothing listening)"}.get(outcome, outcome)
+    if expect is None:
+        mark = "ℹ️ "
+    else:
+        allowed = outcome in ("open", "closed")
+        mark = "✅" if (expect == "allowed") == allowed and not outcome.startswith("error") else "❌"
+    print(f"{mark} [{subnet_name} → {target_ip}:{port}/tcp] {label}" + (f" — expected {expect}" if expect else ""))
+    return outcome
+
+
 ## VPC PEERING
 # Both bridges live on the same host, so cross-VPC packets are routed by the host
 # (subnet -> its gateway on br_<vpc1> -> br_<vpc2> -> subnet). What actually allows or blocks them

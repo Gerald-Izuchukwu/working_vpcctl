@@ -254,3 +254,39 @@ curl -s -m 3 http://10.1.2.10:8080 || echo "private app unreachable from host"  
 ip netns exec vpc1_ns_subnet1 curl -s -m 3 http://10.1.2.10:8080 | head -3             # works from inside the VPC
 
 iptables -S OUTPUT                     # one DROP per private subnet
+
+
+#security groups (step 6)
+# apply-policy reads a JSON policy file and applies the rules with iptables INSIDE the subnet's namespace
+# (chain VPCCTL_SG). Re-applying rebuilds the chain, so edit the file and apply again to change rules.
+# - the whole file is validated first: if anything is wrong, nothing is applied
+# - first matching rule wins (file order); replies to connections the subnet opened are always allowed
+# - protocols: tcp, udp (need "port": 80 or "8000-8100"), icmp, all; optional "source": "10.1.2.0/24"
+# - optional "default": "allow" (unlisted traffic passes, like the brief's example) or "deny" (strict, AWS-style)
+# example files: policies/web_subnet.json (the brief's example), policies/strict_multi.json (2 subnets, default deny)
+
+# servers to test against: 80 and 22 in subnet1
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet1 --port 80
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet1 --port 22
+
+# before: both open
+python3 vpc.py test-port --from_subnet vpc1_ns_subnet2 --target_ip 10.1.1.10 --port 22
+
+# apply the brief's example: allow 80, deny 22
+cat policies/web_subnet.json
+python3 vpc.py apply-policy --file policies/web_subnet.json
+python3 vpc.py test-port --from_subnet vpc1_ns_subnet2 --target_ip 10.1.1.10 --port 80 --expect allowed   # ✅ OPEN
+python3 vpc.py test-port --from_subnet vpc1_ns_subnet2 --target_ip 10.1.1.10 --port 22 --expect blocked   # ✅ BLOCKED
+python3 vpc.py test-port --from_subnet vpc1_ns_subnet2 --target_ip 10.1.1.10 --port 81                    # CLOSED = reachable, nothing listening
+
+# stricter, several subnets in one file
+python3 vpc.py apply-policy --file policies/strict_multi.json
+python3 vpc.py test-port --from_subnet vpc1_ns_subnet2 --target_ip 10.1.1.10 --port 22 --expect allowed   # source rule allows subnet2
+python3 vpc.py test-port --from_subnet vpc1_ns_subnet3 --target_ip 10.1.1.10 --port 22 --expect blocked   # ...but not subnet3
+
+# inspect the rules inside the namespace / in state
+ip netns exec vpc1_ns_subnet1 iptables -S VPCCTL_SG
+python3 -c "import json; print(json.dumps(json.load(open('vpcctl_state.json'))['vpcs']['vpc1']['subnets']['subnet1'].get('security_group'), indent=2))"
+
+# remove the security group (everything allowed again); deleting the subnet also removes it
+python3 vpc.py remove-policy --cidr 10.1.1.0/24

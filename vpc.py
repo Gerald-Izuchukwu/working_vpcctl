@@ -30,6 +30,11 @@ from vpc_lib import (
     allow_subnet_internet,
     block_subnet_internet,
     enable_ip_forwarding,
+    load_policy_file,
+    apply_security_group,
+    remove_security_group,
+    set_subnet_security_group,
+    test_port_access,
     block_host_access,
     allow_host_access,
     test_connectivity_between_subnets,
@@ -219,6 +224,35 @@ def enable_private_subnet(private_subnet_cidr, subnet_name=None, test_ip=None):
         test_private_subnet_connectivity(subnet_name, test_ip)
     print(f"── Private subnet with CIDR {private_subnet_cidr} enabled ──\n")
 
+def apply_policy(policy_file):
+    print(f"\n{BOLD}{WHITE}── Applying security group policy file {policy_file} ──{RESET}")
+    policies = load_policy_file(policy_file)   # validates everything first: a bad file changes nothing
+    if policies is None:
+        return
+    state = load_state()
+    for policy in policies:
+        vpc_name, subnet_name = find_subnet_by_cidr(policy["subnet"])
+        ns_name = state["vpcs"][vpc_name]["subnets"][subnet_name]["namespace"]
+        print(f"{CYAN}Security group for {subnet_name} ({policy['subnet']}) in VPC {vpc_name}:{RESET}")
+        if apply_security_group(ns_name, policy):
+            set_subnet_security_group(policy["subnet"], policy)
+    print(f"{BOLD}{MAGENTA}── Policy applied to {len(policies)} subnet(s) ──{RESET}\n")
+
+def remove_policy(cidr):
+    print(f"\n{BOLD}{WHITE}── Removing security group from subnet {cidr} ──{RESET}")
+    vpc_name, subnet_name = find_subnet_by_cidr(cidr)
+    if vpc_name is None:
+        print(f"{RED}There is no subnet with CIDR {cidr}.{RESET}")
+        return
+    remove_security_group(get_vpc_from_state(vpc_name)["subnets"][subnet_name]["namespace"])
+    set_subnet_security_group(cidr, None)
+    print(f"{BOLD}{MAGENTA}── Done ──{RESET}\n")
+
+def test_port(from_subnet, target_ip, port, expect=None):
+    print(f"\n── Testing TCP port {port}: {from_subnet} → {target_ip} ──")
+    test_port_access(from_subnet, target_ip, port, expect)
+    print(f"── Port test completed ──\n")
+
 def automating_server_deployment(vpc_name, subnet_name, port):
     deploy_webserver(vpc_name, subnet_name, port)
 
@@ -341,6 +375,21 @@ def main():
     p_deploy_webserver.add_argument("--port", required=True, help="")
 
 
+    # apply-policy
+    p_apply = subparsers.add_parser("apply-policy", help="Apply security group rules from a JSON policy file")
+    p_apply.add_argument("--file", required=True, help="Policy file (one policy object or a list), e.g. policies/web_subnet.json")
+
+    # remove-policy
+    p_remove = subparsers.add_parser("remove-policy", help="Remove the security group from a subnet")
+    p_remove.add_argument("--cidr", required=True, help="CIDR of the subnet (e.g. 10.1.1.0/24)")
+
+    # test-port
+    p_port = subparsers.add_parser("test-port", help="Try a TCP connection from a subnet to an IP:port")
+    p_port.add_argument("--from_subnet", required=True, help="Namespace to connect from (e.g. vpc1_ns_subnet2)")
+    p_port.add_argument("--target_ip",   required=True, help="IP to connect to (e.g. 10.1.1.10)")
+    p_port.add_argument("--port",        required=True, type=int, help="TCP port (e.g. 80)")
+    p_port.add_argument("--expect",      choices=["allowed", "blocked"], help="Print ✅/❌ against this expectation")
+
     # peer-vpc
     p_peer = subparsers.add_parser("peer-vpc", help="Peer two VPCs: only the allowed CIDRs can talk across them")
     p_peer.add_argument("--vpc1",       required=True, help="First VPC name (e.g. vpc1)")
@@ -392,6 +441,15 @@ def main():
     elif args.command == "deploy-webserver":
         automating_server_deployment(vpc_name=args.vpc_name, subnet_name=args.subnet_name, port=args.port)
  
+    elif args.command == "apply-policy":
+        apply_policy(args.file)
+
+    elif args.command == "remove-policy":
+        remove_policy(args.cidr)
+
+    elif args.command == "test-port":
+        test_port(args.from_subnet, args.target_ip, args.port, args.expect)
+
     elif args.command == "peer-vpc":
         vpc_peering(args.vpc1, args.vpc2, vpc1_allow=args.vpc1_allow, vpc2_allow=args.vpc2_allow)
 
