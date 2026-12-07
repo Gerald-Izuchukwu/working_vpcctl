@@ -16,7 +16,7 @@ echo
 echo "── Verification ──"
 LEFT_NS=$(ip netns list | awk '{print $1}' | grep "_ns_")
 LEFT_BR=$(ip -o link show type bridge | awk -F': ' '{print $2}' | grep "^br_")
-LEFT_RULES=$( (iptables -S FORWARD; iptables -t nat -S POSTROUTING) | grep "br_")
+LEFT_RULES=$( (iptables -S FORWARD; iptables -S OUTPUT; iptables -t nat -S POSTROUTING) | grep "br_")
 
 [ -z "$LEFT_NS" ]    && echo "✅ no vpcctl namespaces left"   || echo "❌ namespaces left: $LEFT_NS"
 [ -z "$LEFT_BR" ]    && echo "✅ no vpcctl bridges left"      || echo "❌ bridges left: $LEFT_BR"

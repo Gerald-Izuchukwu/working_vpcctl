@@ -236,3 +236,21 @@ ip netns exec vpc2_ns_subnet1 curl -s -m 3 http://10.1.2.10:8080 || echo "privat
 
 # check host forwarding
 cat /proc/sys/net/ipv4/ip_forward      # 1
+
+
+#private subnets unreachable from the host (step 5b)
+# private subnets (the default) also get an OUTPUT rule: the host cannot OPEN connections into them.
+#   -A OUTPUT -o br_vpc1 -d 10.1.2.0/24 -m state --state NEW -j DROP
+# enable-public-subnet removes it, enable-private-subnet adds it back.
+# the private subnet can still connect TO the host (replies get back), and its own VPC / peerings still reach it.
+# subnets created before this step: run enable-private-subnet (or enable-public-subnet) once to apply it.
+# to test a private app now, run curl from inside another subnet with ip netns exec.
+
+# demo: public app reachable from host, private app not
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet1 --port 8080   # public
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet2 --port 8080   # private
+curl -s -m 3 http://10.1.1.10:8080 | head -3                                           # works
+curl -s -m 3 http://10.1.2.10:8080 || echo "private app unreachable from host"         # times out
+ip netns exec vpc1_ns_subnet1 curl -s -m 3 http://10.1.2.10:8080 | head -3             # works from inside the VPC
+
+iptables -S OUTPUT                     # one DROP per private subnet

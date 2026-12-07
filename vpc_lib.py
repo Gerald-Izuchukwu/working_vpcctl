@@ -457,10 +457,10 @@ def remove_vpc_iptables_rules(vpc_name, only_cidr=None):
 
 def purge_leftover_iptables_rules(bridge_name=None, cidr=None):
     """Safety net for rules that were never recorded (e.g. created before state tracking existed):
-    scan FORWARD and POSTROUTING and delete any rule that uses this bridge
+    scan FORWARD, OUTPUT and POSTROUTING and delete any rule that uses this bridge
     or whose source/destination is inside this CIDR."""
     network = ipaddress.ip_network(cidr, strict=False) if cidr else None
-    for table, chain in (("filter", "FORWARD"), ("nat", "POSTROUTING")):
+    for table, chain in (("filter", "FORWARD"), ("filter", "OUTPUT"), ("nat", "POSTROUTING")):
         listing = subprocess.run(["iptables", "-t", table, "-S", chain], capture_output=True, text=True)
         for line in listing.stdout.splitlines():
             tokens = shlex.split(line)
@@ -700,6 +700,37 @@ def block_subnet_internet(subnet_cidr):
         print(f"{GREEN}Internet forwarding blocked for {subnet_cidr}{RESET}")
     else:
         print(f"{subnet_cidr} had no internet forwarding rule (already private)")
+
+def _host_access_rule(subnet_cidr):
+    """(vpc_name, spec) of the OUTPUT rule that stops the host opening connections into a subnet."""
+    vpc_name, _ = find_subnet_by_cidr(subnet_cidr)
+    if vpc_name is None:
+        return None, None
+    return vpc_name, ["-o", f"br_{vpc_name}", "-d", subnet_cidr, "-m", "state", "--state", "NEW", "-j", "DROP"]
+
+def block_host_access(subnet_cidr):
+    """Private subnet: the host itself can no longer open connections into it (OUTPUT chain —
+    the host's own traffic never passes FORWARD). Only NEW connections are dropped, so replies to
+    connections the subnet opens towards the host still work."""
+    vpc_name, spec = _host_access_rule(subnet_cidr)
+    if vpc_name is None:
+        print(f"{RED}Cannot block host access to {subnet_cidr}: no subnet with this CIDR in state.{RESET}")
+        return
+    if add_iptables_rule(vpc_name, "filter", "OUTPUT", spec):
+        print(f"{GREEN}Host access to {subnet_cidr} blocked (private subnet: unreachable from outside its VPC){RESET}")
+
+def allow_host_access(subnet_cidr):
+    """Public subnet: remove the OUTPUT DROP so the host can reach apps in it."""
+    vpc_name, spec = _host_access_rule(subnet_cidr)
+    if vpc_name is None:
+        print(f"{RED}Cannot allow host access to {subnet_cidr}: no subnet with this CIDR in state.{RESET}")
+        return
+    removed = delete_iptables_rule("filter", "OUTPUT", spec)
+    unrecord_iptables_rule(vpc_name, "filter", "OUTPUT", spec)
+    if removed:
+        print(f"{GREEN}Host access to {subnet_cidr} allowed (public subnet){RESET}")
+    else:
+        print(f"Host could already reach {subnet_cidr}")
 
 def enable_ip_forwarding():
     """The host must route between bridges and to the internet. Many Linux hosts ship with this off

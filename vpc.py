@@ -30,6 +30,8 @@ from vpc_lib import (
     allow_subnet_internet,
     block_subnet_internet,
     enable_ip_forwarding,
+    block_host_access,
+    allow_host_access,
     test_connectivity_between_subnets,
     test_public_subnet_connectivity,
     test_private_subnet_connectivity,
@@ -103,6 +105,11 @@ def create_subnet(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr=Non
         configure_default_route(vpc_name, subnet_name, gateway_cidr)
         add_default_route_to_bridge(vpc_name, gateway_cidr)
     add_subnet_to_state(vpc_name, subnet_name, cidr, first_usable_ip, gateway_cidr)
+    # new subnets are private: the host cannot open connections into them until enable-public-subnet
+    # (re-running create-subnet on a subnet that was made public leaves it public)
+    subnet = get_vpc_from_state(vpc_name)["subnets"].get(subnet_name)
+    if subnet and subnet["type"] == "private":
+        block_host_access(cidr)
     print(f"── Subnet {vpc_name}_ns_{subnet_name} ready ──\n")
 
 def delete_subnet(vpc_name, subnet_name):
@@ -192,6 +199,7 @@ def enable_public_subnet(public_subnet_cidr, subnet_name=None, test_ip=None):
         print(f"{RED}There is no subnet with CIDR {public_subnet_cidr} — create it first with create-subnet.{RESET}")
         return
     allow_subnet_internet(public_subnet_cidr)       # forwarding to the internet
+    allow_host_access(public_subnet_cidr)           # the host can reach apps in it
     configure_ip_masquerading(public_subnet_cidr)   # NAT behind the host's IP
     set_subnet_type(public_subnet_cidr, "public")
     if subnet_name and test_ip:
@@ -204,6 +212,7 @@ def enable_private_subnet(private_subnet_cidr, subnet_name=None, test_ip=None):
         print(f"{RED}There is no subnet with CIDR {private_subnet_cidr} — create it first with create-subnet.{RESET}")
         return
     block_subnet_internet(private_subnet_cidr)
+    block_host_access(private_subnet_cidr)          # the host cannot open connections into it
     disable_ip_masquerading(private_subnet_cidr)
     set_subnet_type(private_subnet_cidr, "private")
     if subnet_name and test_ip:
