@@ -642,15 +642,23 @@ def enable_forwarding_between_bridge_and_external_interface(bridge_name):
     if not host_interface:
         print(f"{RED}Cannot enable forwarding without identifying the host's internet-facing interface.{RESET}")
         return
-    # Allow forwarding between the bridge and the host's internet-facing interface:
-    # everything out, and only replies back in
-    ok1 = add_iptables_rule(bridge_name, "filter", "FORWARD", ["-i", f"br_{bridge_name}", "-o", host_interface, "-j", "ACCEPT"])
-    ok2 = add_iptables_rule(bridge_name, "filter", "FORWARD", ["-i", host_interface, "-o", f"br_{bridge_name}", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+    # Internet access is per subnet: by default everything from the bridge to the internet is dropped
+    # (appended at the END of FORWARD), and enable-public-subnet inserts an ACCEPT for one subnet at the
+    # TOP (see allow_subnet_internet). Replies to connections a public subnet opened are let back in.
+
+    # VPCs created before per-subnet control had a blanket ACCEPT — remove it so private subnets stay private
+    legacy = ["-i", f"br_{bridge_name}", "-o", host_interface, "-j", "ACCEPT"]
+    if delete_iptables_rule("filter", "FORWARD", legacy):
+        print(f"{YELLOW}Removed old blanket internet ACCEPT rule for br_{bridge_name}{RESET}")
+    unrecord_iptables_rule(bridge_name, "filter", "FORWARD", legacy)
+
+    ok1 = add_iptables_rule(bridge_name, "filter", "FORWARD", ["-i", host_interface, "-o", f"br_{bridge_name}", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+    ok2 = add_iptables_rule(bridge_name, "filter", "FORWARD", ["-i", f"br_{bridge_name}", "-o", host_interface, "-j", "DROP"])
 
     if ok1 and ok2:
-        print(f"{GREEN}Forwarding enabled between bridge {bridge_name} and interface {host_interface}{RESET}")
+        print(f"{GREEN}Internet access for br_{bridge_name} via {host_interface}: blocked by default (subnets are private until made public){RESET}")
     else:
-        print(f"{RED}Error enabling forwarding between bridge {bridge_name} and interface {host_interface}{RESET}")
+        print(f"{RED}Error configuring internet access between bridge {bridge_name} and interface {host_interface}{RESET}")
 
 def disable_ip_masquerading(subnet_cidr):
     host_interface = identify_host_internet_facing_interface()
@@ -667,32 +675,45 @@ def disable_ip_masquerading(subnet_cidr):
     else:
         print(f"IP masquerading disabled for {subnet_cidr} via {host_interface}")
 
-def disable_private_subnet_forwarding_to_external_interface(subnet_cidr):
-    #Remove the FORWARD rules that were added when subnet was made public.
+def allow_subnet_internet(subnet_cidr):
+    """Let one subnet send traffic to the internet (inserted at the top, above the VPC's default DROP)."""
     host_interface = identify_host_internet_facing_interface()
-    if not host_interface:
-        print("Cannot disable IP masquerading without identifying the host's internet-facing interface.")
+    vpc_name, _ = find_subnet_by_cidr(subnet_cidr)
+    if not host_interface or vpc_name is None:
+        print(f"{RED}Cannot allow internet for {subnet_cidr}: {'no internet-facing interface' if not host_interface else 'no subnet with this CIDR in state'}.{RESET}")
         return
-    result = subprocess.run(["iptables", "-A", "FORWARD", "-s", subnet_cidr, "-o", host_interface, "-j", "DROP"], capture_output=True, text=True)
-    if result.returncode != 0:
-        print(f"Error disabling IP masquerading for {subnet_cidr} via {host_interface}")
-        print(result.stderr.strip())
-    else:
-        print(f"IP masquerading disabled for {subnet_cidr} via {host_interface}")
+    spec = ["-i", f"br_{vpc_name}", "-o", host_interface, "-s", subnet_cidr, "-j", "ACCEPT"]
+    if add_iptables_rule(vpc_name, "filter", "FORWARD", spec, insert=True):
+        print(f"{GREEN}Internet forwarding allowed for {subnet_cidr} (br_{vpc_name} -> {host_interface}){RESET}")
 
-def routing_through_public_subnet_as_nat(private_subnet, private_subnet_cidr, public_subnet, public_subnet_cidr, host_interface, veth_interface):
-    result = subprocess.run(["ip", "netns", "exec", f"{private_subnet}", "ip", "route", "add", "default", "via", public_subnet_cidr.split("/")[0]], capture_output=True, text=True)
+def block_subnet_internet(subnet_cidr):
+    """Remove a subnet's internet ACCEPT so the VPC's default DROP applies to it again."""
+    host_interface = identify_host_internet_facing_interface()
+    vpc_name, _ = find_subnet_by_cidr(subnet_cidr)
+    if not host_interface or vpc_name is None:
+        print(f"{RED}Cannot block internet for {subnet_cidr}: {'no internet-facing interface' if not host_interface else 'no subnet with this CIDR in state'}.{RESET}")
+        return
+    spec = ["-i", f"br_{vpc_name}", "-o", host_interface, "-s", subnet_cidr, "-j", "ACCEPT"]
+    removed = delete_iptables_rule("filter", "FORWARD", spec)
+    unrecord_iptables_rule(vpc_name, "filter", "FORWARD", spec)
+    if removed:
+        print(f"{GREEN}Internet forwarding blocked for {subnet_cidr}{RESET}")
+    else:
+        print(f"{subnet_cidr} had no internet forwarding rule (already private)")
+
+def enable_ip_forwarding():
+    """The host must route between bridges and to the internet. Many Linux hosts ship with this off
+    (Docker turns it on, which is why it worked in the container). Left on at teardown: other software may rely on it."""
+    with open("/proc/sys/net/ipv4/ip_forward") as f:
+        if f.read().strip() == "1":
+            print(f"{GREEN}IP forwarding already enabled on the host.{RESET}")
+            return
+    result = subprocess.run(["sysctl", "-w", "net.ipv4.ip_forward=1"], capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"Error configuring default route in namespace {private_subnet} via public subnet {public_subnet_cidr}")
+        print(f"{RED}Error enabling IP forwarding (net.ipv4.ip_forward){RESET}")
         print(result.stderr.strip())
         return
-    print(f"Default route configured in namespace ns_{private_subnet} via public subnet {public_subnet_cidr}")
-    result2 = subprocess.run(["ip", "netns", "exec", f"{private_subnet}",  "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", veth_interface, "-j", "MASQUERADE"], capture_output=True, text=True)
-    if result2.returncode != 0:
-        print(f"Error configuring IP masquerading for traffic from {private_subnet_cidr} to {public_subnet_cidr} via {veth_interface}")
-        print(result2.stderr.strip())
-    else:
-        print(f"IP masquerading configured for traffic from {private_subnet_cidr} to {public_subnet_cidr} via {veth_interface}")
+    print(f"{GREEN}IP forwarding enabled on the host (net.ipv4.ip_forward=1).{RESET}")
 
 def test_connectivity_between_subnets(subnet1, subnet2, test_ip):
     result = subprocess.run(["ip", "netns", "exec", f"{subnet1}", "ping", "-c", "3", test_ip], capture_output=True, text=True)

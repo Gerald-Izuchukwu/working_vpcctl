@@ -27,6 +27,9 @@ from vpc_lib import (
     configure_ip_masquerading,
     enable_forwarding_between_bridge_and_external_interface,
     disable_ip_masquerading,
+    allow_subnet_internet,
+    block_subnet_internet,
+    enable_ip_forwarding,
     test_connectivity_between_subnets,
     test_public_subnet_connectivity,
     test_private_subnet_connectivity,
@@ -48,6 +51,7 @@ from vpc_lib import (
     get_vpc_from_state,
     find_overlapping_vpc,
     set_subnet_type,
+    find_subnet_by_cidr,
     remove_vpc_from_state,
     remove_subnet_from_state,
     load_state,
@@ -72,6 +76,7 @@ def create_vpc(name, cidr):
     if overlapping:
         print(f"{RED}CIDR {cidr} overlaps VPC {overlapping} ({get_vpc_from_state(overlapping)['cidr']}). VPCs must not overlap.{RESET}")
         return
+    enable_ip_forwarding()
     create_bridge(name)
     pin_bridge_mac(name)
     add_vpc_to_state(name, cidr)
@@ -183,22 +188,26 @@ def test_subnet_connectivity(subnet1, subnet2, test_ip):
 
 def enable_public_subnet(public_subnet_cidr, subnet_name=None, test_ip=None):
     print(f"\n── Enabling public subnet with CIDR {public_subnet_cidr} ──")
-    if subnet_name and test_ip:
-        configure_ip_masquerading(public_subnet_cidr)
-        test_public_subnet_connectivity(subnet_name, test_ip)
-    else:
-        configure_ip_masquerading(public_subnet_cidr)
+    if find_subnet_by_cidr(public_subnet_cidr)[0] is None:
+        print(f"{RED}There is no subnet with CIDR {public_subnet_cidr} — create it first with create-subnet.{RESET}")
+        return
+    allow_subnet_internet(public_subnet_cidr)       # forwarding to the internet
+    configure_ip_masquerading(public_subnet_cidr)   # NAT behind the host's IP
     set_subnet_type(public_subnet_cidr, "public")
+    if subnet_name and test_ip:
+        test_public_subnet_connectivity(subnet_name, test_ip)
     print(f"── Public subnet with CIDR {public_subnet_cidr} enabled ──\n")
 
 def enable_private_subnet(private_subnet_cidr, subnet_name=None, test_ip=None):
     print(f"\n── Enabling private subnet with CIDR {private_subnet_cidr} ──")
-    if subnet_name and test_ip:
-        disable_ip_masquerading(private_subnet_cidr)
-        test_private_subnet_connectivity(subnet_name, test_ip)
-    else:
-        disable_ip_masquerading(private_subnet_cidr)
+    if find_subnet_by_cidr(private_subnet_cidr)[0] is None:
+        print(f"{RED}There is no subnet with CIDR {private_subnet_cidr} — create it first with create-subnet.{RESET}")
+        return
+    block_subnet_internet(private_subnet_cidr)
+    disable_ip_masquerading(private_subnet_cidr)
     set_subnet_type(private_subnet_cidr, "private")
+    if subnet_name and test_ip:
+        test_private_subnet_connectivity(subnet_name, test_ip)
     print(f"── Private subnet with CIDR {private_subnet_cidr} enabled ──\n")
 
 def automating_server_deployment(vpc_name, subnet_name, port):

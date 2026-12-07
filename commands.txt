@@ -205,3 +205,34 @@ python3 vpc.py unpeer-vpc --vpc1 vpc1 --vpc2 vpc2
 
 # create-vpc now refuses a CIDR that overlaps an existing VPC
 python3 vpc.py create-vpc --cidr 10.1.128.0/17 --name vpc4      # refused: overlaps vpc1
+
+
+#public / private subnets & NAT gateway (step 5)
+# every subnet starts PRIVATE: the VPC has a default DROP for bridge -> internet (last rule in FORWARD).
+# enable-public-subnet inserts an ACCEPT for that subnet at the top + a MASQUERADE (NAT) rule.
+# enable-private-subnet removes both, so the host drops the subnet's internet traffic itself
+# (before, private packets still left eth0 un-NATed — they only "failed" because replies could not come back).
+# create-vpc also turns on net.ipv4.ip_forward if the host has it off (normal Linux hosts do; Docker turns it on).
+# VPCs created before this step: re-run create-vpc to swap the old blanket internet ACCEPT for the default DROP.
+
+python3 vpc.py enable-public-subnet  --cidr 10.1.1.0/24 --subnet vpc1_ns_subnet1 --test_ip 8.8.8.8    # ✅ Internet reachable
+python3 vpc.py enable-private-subnet --cidr 10.1.2.0/24 --subnet vpc1_ns_subnet2 --test_ip 8.8.8.8    # ✅ Correctly isolated
+python3 vpc.py enable-private-subnet --cidr 10.1.3.0/24 --subnet vpc1_ns_subnet3 --test_ip 8.8.8.8    # new subnets are already private
+
+# proof that private traffic is dropped by the host: the DROP counter goes up by the number of pings
+iptables -L FORWARD -v -n | grep "br_vpc1 *eth0"
+ip netns exec vpc1_ns_subnet2 ping -c3 -W1 8.8.8.8
+iptables -L FORWARD -v -n | grep "br_vpc1 *eth0"
+
+# private subnets still talk inside the VPC (and over a peering if allowed), just not to the internet
+python3 vpc.py test-connectivity --subnet1 vpc1_ns_subnet2 --subnet2 vpc1_ns_subnet1 --test_ip 10.1.1.10
+
+# app in public vs private subnet
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet1 --port 8080
+python3 vpc.py deploy-webserver --vpc_name vpc1 --subnet_name subnet2 --port 8080
+ip netns exec vpc1_ns_subnet1 curl -s -m 3 http://8.8.8.8 >/dev/null; echo "public  -> internet exit code $? (0 or 52 = reached)"
+ip netns exec vpc1_ns_subnet2 curl -s -m 3 http://1.1.1.1 >/dev/null; echo "private -> internet exit code $? (28 = timed out = blocked)"
+ip netns exec vpc2_ns_subnet1 curl -s -m 3 http://10.1.2.10:8080 || echo "private app unreachable from another VPC"
+
+# check host forwarding
+cat /proc/sys/net/ipv4/ip_forward      # 1
