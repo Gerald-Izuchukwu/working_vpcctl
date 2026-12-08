@@ -1,0 +1,40 @@
+# vpcctl.yaml: describe the VPCs you want, then run:
+#   sudo python3 vpc.py apply --dry-run     # check the file and see the steps
+#   sudo python3 vpc.py apply               # build it (safe to re-run: existing parts are skipped)
+#
+# This file builds the same setup as demo.sh: two VPCs, each with a public and a private subnet,
+# the public subnets peered with each other, and a security group on vpc1's public subnet.
+# The host IP (.10) and gateway (.1) of each subnet are worked out from its CIDR; set ip/gateway to override.
+
+# interface: eth0          # host interface for internet access (default: detected from the default route)
+
+vpcs:
+  vpc1:
+    cidr: 10.1.0.0/16
+    subnets:
+      public:
+        cidr: 10.1.1.0/24
+        type: public
+        webservers: [8080, 80]
+      private:
+        cidr: 10.1.2.0/24          # type defaults to private
+        webservers: [8080]
+
+  vpc2:
+    cidr: 10.2.0.0/16
+    subnets:
+      public:
+        cidr: 10.2.1.0/24
+        type: public
+        webservers: [8080]
+      private:
+        cidr: 10.2.2.0/24
+
+peerings:
+  - vpcs: [vpc1, vpc2]
+    allow:                         # subnet names or CIDRs; leave allow out to open the whole VPCs
+      vpc1: [public]
+      vpc2: [public]
+
+policies:                          # same JSON format as apply-policy; paths are relative to this file
+  - policies/web_subnet.json

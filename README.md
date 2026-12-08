@@ -219,3 +219,98 @@ A few bugs that taught me something about AWS. More detail is in the [article](h
 ## Author
 
 **Gerald Izuchukwu**, DevOps engineer. [GitHub](https://github.com/Gerald-Izuchukwu) · [dev.to](https://dev.to/gerald_izuchukwu) · [Medium](https://medium.com/@geraldlouisugwunna)
+
+---
+
+## Version 2: declarative config (`version_2/`)
+
+Version 2 lets you describe your whole network in one file, **`vpcctl.yaml`**, and build it with one command, instead of running `create-vpc`, `create-subnet`, `peer-vpc` and so on one by one. It works like Terraform or Kubernetes manifests: you write what you want, and `vpcctl apply` works out what to do.
+
+It lives in its own folder, so the original tool above is unchanged. All the original commands still work inside `version_2/` too.
+
+> **Status:** phase 2, first version. `apply` creates and updates, but never deletes. `plan`, `destroy` and `--prune` come next.
+
+### Quick start
+
+```bash
+cd version_2
+sudo apt-get install -y python3-yaml     # the only extra dependency (or write the config as JSON)
+sudo python3 vpc.py apply --dry-run      # check the file and list the steps; changes nothing
+sudo python3 vpc.py apply                # build it
+sudo python3 vpc.py apply                # run again: "Nothing to do — the host already matches vpcctl.yaml"
+```
+
+`apply` reads `vpcctl.yaml` by default. Use `-f other.yaml` (or `-f other.json`) for another file.
+
+### The config file
+
+This is the example in [`version_2/vpcctl.yaml`](version_2/vpcctl.yaml). It builds the same setup as `demo.sh`:
+
+```yaml
+vpcs:
+  vpc1:
+    cidr: 10.1.0.0/16
+    subnets:
+      public:
+        cidr: 10.1.1.0/24
+        type: public
+        webservers: [8080, 80]
+      private:
+        cidr: 10.1.2.0/24          # type defaults to private
+        webservers: [8080]
+  vpc2:
+    cidr: 10.2.0.0/16
+    subnets:
+      public:  { cidr: 10.2.1.0/24, type: public, webservers: [8080] }
+      private: { cidr: 10.2.2.0/24 }
+
+peerings:
+  - vpcs: [vpc1, vpc2]
+    allow:                         # subnet names or CIDRs; leave allow out to open the whole VPCs
+      vpc1: [public]
+      vpc2: [public]
+
+policies:                          # security group files, same JSON format as apply-policy
+  - policies/web_subnet.json
+```
+
+| Setting | Required | Default | Meaning |
+|---|---|---|---|
+| `interface` (top level or per VPC) | no | detected from the default route | Host interface used for internet access |
+| `vpcs.<name>.cidr` | yes | | The VPC range |
+| `subnets.<name>.cidr` | yes | | Must be inside the VPC and not overlap another subnet |
+| `subnets.<name>.type` | no | `private` | `public` or `private` |
+| `subnets.<name>.ip` | no | the 10th address (e.g. `10.1.1.10/24`) | The subnet's host address |
+| `subnets.<name>.gateway` | no | the 1st address (e.g. `10.1.1.1/24`) | The gateway IP on the bridge |
+| `subnets.<name>.webservers` | no | none | Ports to run the test web server on |
+| `peerings[].vpcs` | yes, per peering | | The two VPCs to peer |
+| `peerings[].allow.<vpc>` | no | the whole VPC | Subnet names or CIDRs allowed across the peering |
+| `policies` | no | none | Security group policy files, relative to the config file |
+
+You no longer write `--first_usable_ip` and `--gateway_cidr` by hand: they're worked out from the CIDR.
+
+### How `apply` behaves
+
+- **It checks the whole file before changing anything.** That covers overlapping VPCs or subnets, subnets outside their VPC, bad types or ports, unknown settings (typos), peerings to VPCs that aren't defined, and missing policy files. Every problem is listed at once, nothing is built, and the exit code is 1.
+- **It checks the file against what already exists.** Changing an existing VPC's or subnet's CIDR, or a peering's allowed subnets, is refused with "delete it first" or "unpeer first".
+- **It runs steps in a fixed order:** VPCs → subnets → public/private → peerings → web servers → security groups. Each step calls the same function as the matching CLI command.
+- **It's safe to re-run.** Parts that already match are skipped. If something drifted, for example a web server died or a subnet was switched to private by hand, only that part gets fixed.
+- **It stops at the first failure.** Fix the problem and run `apply` again: finished steps are skipped.
+
+### Limitations (for now)
+
+- **Nothing is ever deleted.** A VPC removed from the file stays on the host. Use `delete` for that.
+- **Security group rules are checked late.** The rules in a policy file are only checked when they're applied, at the last step.
+- **`version_2/` has its own `vpcctl_state.json`.** Don't build networks from the top-level folder and `version_2/` on the same host at the same time.
+
+### What's in `version_2/`
+
+```
+vpc.py           The original CLI plus the `apply` command
+vpc_config.py    New: reads vpcctl.yaml, checks it, fills in defaults, plans the steps
+vpcctl.yaml      Example config (the demo.sh setup)
+vpc_lib.py       Unchanged copy
+colors.py        Unchanged copy
+cleanup.sh       Unchanged copy
+policies/        web_subnet.json, used by the example config
+```

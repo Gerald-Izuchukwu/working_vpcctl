@@ -20,6 +20,7 @@ It is written so you can read it once, understand the whole tool, and explain it
 10. [Walkthroughs: what happens when you run a command](#10-walkthroughs)
 11. [Known quirks and leftovers](#11-known-quirks-and-leftovers)
 12. [Glossary (for explaining to others)](#12-glossary)
+13. [Version 2: the declarative config (`version_2/`)](#13-version-2-the-declarative-config-version_2)
 
 ---
 
@@ -688,3 +689,192 @@ leftovers → `ip link delete br_vpc1` → forget the VPC.
 | **`-I` vs `-A`** | Insert a rule at the top of a chain vs append it at the bottom. The first matching rule wins. |
 | **Idempotent** | Running the same command again changes nothing and causes no errors. |
 | **State file** | `vpcctl_state.json`: vpcctl's memory of what it built. |
+
+---
+
+## 13. Version 2: the declarative config (`version_2/`)
+
+Everything above describes the original tool, where you build a network one command at a time.
+Version 2 adds **`vpcctl.yaml`**: you describe the whole network in one file, and `vpc.py apply`
+builds it. This section covers what changed and how the new code works.
+
+### 13.1 The idea in one paragraph
+
+The original commands are **imperative**: *create this VPC, then this subnet, then peer these two*.
+The config file is **declarative**: *this is what should exist*. `apply` compares the file with
+`vpcctl_state.json` (what vpcctl has already built), makes a list of the missing steps, and runs
+them with **the same functions the CLI commands already use**. None of the networking code was
+rewritten. Version 2 is a layer on top that decides *which* functions to call and in what order.
+
+```
+vpcctl.yaml ──► vpc_config.load_config ──► vpc_config.plan ──► vpc.apply_config ──► create_vpc, create_subnet, ...
+               (read, check, defaults)    (what's missing?)    (run the steps)      (unchanged recipes in vpc.py)
+                       ▲                        ▲
+                       └──── vpcctl_state.json ─┘
+```
+
+### 13.2 The files in `version_2/`
+
+| File | Status | What it is |
+|---|---|---|
+| `vpc_config.py` | **new** | Reads the config, checks it, fills in defaults, plans the steps. **Never changes the host.** |
+| `vpcctl.yaml` | **new** | Example config that builds the same network as `demo.sh` |
+| `vpc.py` | **changed** | Recipe functions now return `True`/`False`; new `apply_config()` and the `apply` subcommand |
+| `vpc_lib.py`, `colors.py`, `cleanup.sh`, `policies/web_subnet.json` | copied unchanged | So the folder runs on its own |
+
+`vpc_config.py` imports from `vpc_lib.py` (validators and `listening_tcp_ports`) but **not** from
+`vpc.py`. `vpc.py` imports `vpc_config`. Imports only go one way, so there is no circular import,
+and `vpc_config.py` can be tested without root or Linux: it only reads files and the state.
+
+Because `vpc_lib.py` keeps the state file next to itself (`BASE_DIR`), `version_2/` has its **own**
+`vpcctl_state.json` and `vpcctl.log`.
+
+### 13.3 Changes to `vpc.py`
+
+**1. The recipe functions report success.** Before, `create_vpc`, `create_subnet` and the others
+printed an error and did a bare `return`, so the caller couldn't tell success from failure. `apply`
+has to stop at the first failure, so they now return `True` or `False`:
+
+| Function | Returns `False` when | Returns `True` when |
+|---|---|---|
+| `_print_errors(errors)` | always (so `return _print_errors(...)` means "failed") | never |
+| `create_vpc` | validation fails, the CIDR or interface conflicts, the bridge can't be created | the VPC is ready |
+| `create_subnet` | validation fails or any build step fails | the subnet is ready |
+| `enable_public_subnet` / `enable_private_subnet` | no subnet has that CIDR | done |
+| `apply_policy` | the file is invalid, or a subnet's chain couldn't be built | every policy applied |
+| `vpc_peering` | same VPC twice, a VPC missing, CIDRs overlap, bad allowed CIDRs, already peered *differently* | peered, or already peered *the same way* |
+
+The CLI behaves exactly as before, because `main()` ignores these return values (except for `apply`).
+
+**2. New function `apply_config(path, dry_run=False)`:**
+1. `load_state()`, then `vpc_config.load_config(path, state)`. If there are any problems, it prints them all with "nothing was changed" and returns `False`.
+2. `vpc_config.plan(config, state)` gives the list of steps. If the list is empty, it prints "Nothing to do" and returns `True`.
+3. Prints the numbered steps. With `--dry-run` it stops here.
+4. Runs each step through a `runners` table that maps a step kind to the existing function: `create_vpc` → `create_vpc`, `create_subnet` → `create_subnet`, `enable_public` → `enable_public_subnet`, `enable_private` → `enable_private_subnet`, `peer` → `vpc_peering`, `deploy_webserver` → `deploy_webserver` (from `vpc_lib.py`), `apply_policy` → `apply_policy`.
+5. If a step returns `False`, it prints "Stopped at step N … run apply again" and returns `False`.
+
+**3. New subcommand `apply [-f FILE] [--dry-run]`.** `-f` defaults to `vpcctl.yaml`. The process
+exits with code 0 on success and 1 on failure, so scripts and CI can check it. `apply --dry-run`
+counts as read-only and is not written to `vpcctl.log`, like `list` and `show`.
+
+### 13.4 Every function in `vpc_config.py`
+
+**Loading**
+
+#### `load_config_file(path)`
+Reads the file and returns `(data, errors)`. `.json` files are parsed with `json`. Anything else is
+parsed as YAML with `yaml.safe_load`, which never runs code from the file. PyYAML is imported
+**only here**, so if it's missing you get a clear message (`apt-get install -y python3-yaml`, or use
+JSON) instead of a crash when `vpc.py` starts.
+
+**Checking and defaults**
+
+#### `normalize_config(data, base_dir)`
+The main checker. It walks the whole file, **collects every problem instead of stopping at the
+first**, and returns `(config, errors)`. `config` is a cleaned-up copy with every default filled in:
+```
+{"vpcs": {name: {"cidr", "interface", "subnets": {name: {"cidr", "type", "ip", "gateway", "webservers", ...}}}},
+ "peerings": [{"vpcs": [a, b], "allowed": {a: [CIDRs], b: [CIDRs]}}],
+ "policies": [{"path": absolute path, "policies": [parsed JSON entries]}]}
+```
+What it checks, in order:
+1. Top level: it's a mapping, `vpcs` exists, and there are no unknown keys.
+2. Each VPC: `validate_vpc_config` (from `vpc_lib.py`, the same check `create-vpc` uses) for the name and CIDR.
+3. Each subnet: `_normalize_subnet` (below). Subnets in the same VPC must not overlap.
+4. VPCs in the file must not overlap each other.
+5. Each peering: exactly two different VPCs, both defined under `vpcs`, no pair listed twice, and `allow` keys must be the two peered VPCs. `allow` entries are turned into CIDRs by `_resolve_allowed`. A VPC with no `allow` entry gets its whole CIDR, the same default as `peer-vpc`.
+6. Each policy file: the path is taken relative to the config file. The file must exist and be valid JSON, every `subnet` in it must be the CIDR of a subnet in the config, and no subnet may get policies from two files.
+
+#### `_normalize_subnet(vpc_name, vpc_net, subnet_name, data, errors)`
+Checks one subnet and fills in its defaults:
+- the name matches `SUBNET_NAME_PATTERN` (from `vpc_lib.py`);
+- `cidr` is a strict IPv4 network inside the VPC, and at least `/30` (room for a gateway and a host);
+- `type` is `public` or `private` (default `private`);
+- `ip` and `gateway` default to `default_ip` / `default_gateway`, then go through `_check_host_address`, and must differ;
+- `webservers` is a port or a list of ports from 1 to 65535.
+
+It also records `ip_given` / `gateway_given`, so `check_against_state` knows whether the user typed
+them or they're defaults.
+
+#### `default_gateway(net)` / `default_ip(net)`
+The gateway is the first address (`10.1.1.1/24`). The host is the 10th (`10.1.1.10/24`), which matches
+the manual commands, or the 2nd in subnets smaller than 12 addresses. Both keep the subnet's prefix,
+as `create_subnet` expects.
+
+#### `_check_host_address(value, label, net, errors)`
+The same rules `validate_subnet_config` applies to `--first_usable_ip` / `--gateway_cidr`: a valid IP
+**with** the subnet's prefix, inside the subnet, and not the network or broadcast address.
+
+#### `_resolve_allowed(vpc_name, vpc, entries, label, errors)`
+Turns a peering's `allow` list into CIDRs. An entry that names a subnet of that VPC becomes that
+subnet's CIDR (`public` → `10.1.1.0/24`). Anything else must be a network CIDR inside the VPC.
+
+#### `_network(value, label, errors)` / `_unknown_keys(data, allowed, label, errors)`
+Small helpers. `_network` parses a strict IPv4 network or adds an error. `_unknown_keys` reports
+settings that aren't allowed at that level, which catches typos like `cdir:` or `subnet:`.
+
+#### `check_against_state(config, state)`
+Phase 2 only creates and updates, so anything in the file that would need something deleted is
+refused here, before any step runs:
+- a VPC in the file overlaps an existing VPC that **isn't** in the file;
+- an existing VPC has a different CIDR, or a different interface;
+- a new subnet overlaps an existing subnet of the same VPC;
+- an existing subnet has a different CIDR, IP or gateway;
+- an existing peering has different allowed CIDRs (`_same_allowed` compares them, ignoring order).
+
+**Adopting existing settings:** if a subnet already exists with the same CIDR and the file left out
+`ip` or `gateway`, the existing values are used instead of the defaults. That way a subnet made by
+hand with `--first_usable_ip 10.1.1.50/24` doesn't conflict with the `.10` default.
+
+#### `load_config(path, state)`
+The one call `vpc.py` makes: `load_config_file` → `normalize_config` → `check_against_state`.
+Returns `(config, [])` or `(None, errors)`.
+
+**Planning**
+
+#### `plan(config, state, listening_ports=listening_tcp_ports)`
+Returns the ordered list of steps, each a tuple `(kind, args, description)`. Only **missing or
+different** things become steps:
+
+| Step | Added when |
+|---|---|
+| `create_vpc` | the VPC isn't in state |
+| `create_subnet` | the subnet isn't in state |
+| `enable_public` / `enable_private` | the wanted type differs from the type in state (a new subnet counts as `private`, because `create_subnet` makes it private) |
+| `peer` | there's no peering between the two VPCs in state |
+| `deploy_webserver` | the port isn't listening in the subnet's namespace (checked live with `listening_tcp_ports`, i.e. `ss -ltn`) |
+| `apply_policy` | any subnet in the file has a different `security_group` in state than the file describes |
+
+The steps are grouped in a fixed order: **VPCs → subnets → public/private → peerings → web
+servers → security groups**. Each step needs the earlier ones: a subnet needs its VPC, a peering
+needs the VPCs, a policy needs its subnet's namespace.
+
+`listening_ports` is a parameter so tests can pass a fake function. That's how the planner was tested
+on macOS, where `ip netns` doesn't exist.
+
+### 13.5 Walkthrough: `apply` on a clean host, then again
+
+**First run** with the example `vpcctl.yaml`:
+1. Load and check: no problems. Defaults are filled in (`vpc1/public` → IP `10.1.1.10/24`, gateway `10.1.1.1/24`, and so on). `allow: vpc1: [public]` → `10.1.1.0/24`.
+2. State is empty, so `plan` returns 14 steps: 2 × `create_vpc`, 4 × `create_subnet`, 2 × `enable_public`, 1 × `peer`, 4 × `deploy_webserver`, 1 × `apply_policy`.
+3. Each step runs the normal recipe, so everything in sections 6 and 10 happens exactly as if the commands had been typed by hand: the same bridges, namespaces, iptables rules and state entries.
+
+**Second run:** state now records both VPCs, all four subnets with their types, the peering and the
+security group, and `ss` shows the four ports listening. `plan` returns an empty list:
+"Nothing to do — the host already matches vpcctl.yaml".
+
+**After drift**, for example the vpc2 web server was killed and `enable-private-subnet` was run on
+vpc1/public: `plan` returns only `make vpc1/public public` and `start web server in vpc2/public on
+port 8080`.
+
+**A failing step**, for example a bad rule in the policy file: steps 1–13 succeed and are recorded in
+state, step 14 returns `False`, and `apply` stops with exit code 1. After fixing the file, the next
+`apply` plans only that one step.
+
+### 13.6 Limitations and next steps
+
+- **No deletes yet.** Removing something from the file leaves it on the host. Next come `plan` (a full diff that includes removals), `destroy -f vpcctl.yaml`, and `apply --prune`.
+- **Policy rules are checked late.** `normalize_config` checks that policy files exist and point at config subnets, but the rules themselves are only checked by `load_policy_file` when the last step runs. That's because `load_policy_file` looks subnets up in state, and they don't exist yet at planning time. The fix is to split the rule checks out into a `validate_policy()` that both can use.
+- **Security groups only come from files.** Inline `security_group:` blocks under a subnet would come after that refactor.
+- **Peerings must name VPCs defined in the same file.**
+- **One state file per folder.** Don't mix the top-level tool and `version_2/` on the same host.
